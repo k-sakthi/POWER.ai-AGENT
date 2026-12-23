@@ -63,6 +63,10 @@ from gui.hud import (
     HudCanvas,
 )
 from gui.companion import MiniCompanion
+try:
+    from gui.app_companion import PebblePodWindow
+except Exception:
+    PebblePodWindow = None
 from gui.widgets import (
     FileDropZone,
     LogWidget,
@@ -430,6 +434,23 @@ class MainWindow(QMainWindow):
         self._ready = self._check_config()
         if not self._ready:
             self._show_setup()
+
+        # App-only Concept C (Pebble Visor Pod): shown only while POWER runs.
+        self._app_companion = None
+        if PebblePodWindow is not None:
+            try:
+                self._app_companion = PebblePodWindow(self)
+                self._app_companion.show()
+            except Exception:
+                self._app_companion = None
+
+        # Sync live state + voice level to the detached Concept A Obsidian Orb.
+        self._last_comp_state = ""
+        self._last_comp_level = -1.0
+        self._last_comp_push = 0.0
+        self._companion_sync_tmr = QTimer(self)
+        self._companion_sync_tmr.timeout.connect(self._sync_companion)
+        self._companion_sync_tmr.start(80)
 
         sc_mute = QShortcut(QKeySequence("F4"), self)
         sc_mute.activated.connect(self._toggle_mute)
@@ -2905,12 +2926,44 @@ class MainWindow(QMainWindow):
         if self.on_text_command:
             threading.Thread(target=self.on_text_command, args=(txt,), daemon=True).start()
 
+    def _sync_companion(self) -> None:
+        state = str(getattr(self.hud, "state", "IDLE") or "IDLE").upper()
+        level = float(getattr(self.hud, "_amp_disp", 0.0) or 0.0)
+        now = time.monotonic()
+        if (
+            state != self._last_comp_state
+            or abs(level - self._last_comp_level) >= 0.03
+            or (now - self._last_comp_push) >= 1.2
+        ):
+            self._last_comp_state = state
+            self._last_comp_level = level
+            self._last_comp_push = now
+            MiniCompanion.publish_state(state, level)
+
     def _apply_state(self, state: str):
-        MiniCompanion.publish_state(state)
+        level = float(getattr(self.hud, "_amp_disp", 0.0) or 0.0)
+        self._last_comp_state = str(state or "IDLE").upper()
+        self._last_comp_level = level
+        self._last_comp_push = time.monotonic()
+        MiniCompanion.publish_state(state, level)
         self.hud.state    = state
         self.hud.speaking = (state == "SPEAKING")
         if hasattr(self, "_state_chip"):
             self._state_chip.set_state(state)
+
+    def closeEvent(self, event):
+        try:
+            if hasattr(self, "_companion_sync_tmr"):
+                self._companion_sync_tmr.stop()
+        except Exception:
+            pass
+        try:
+            if getattr(self, "_app_companion", None) is not None:
+                self._app_companion.shutdown()
+                self._app_companion = None
+        except Exception:
+            pass
+        super().closeEvent(event)
 
     def _check_config(self) -> bool:
         d = _read_full_config()

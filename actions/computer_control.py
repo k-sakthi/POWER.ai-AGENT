@@ -13,10 +13,16 @@ else:
     _WIN_HIDE: dict = {}
 import time
 import random
+import threading
 from pathlib import Path
 
 from core import appidentity, outcome
 from core.lazyimport import LazyModule, installed
+
+# Thread-safe cache of the most recent screenview.View so the assistant can
+# call list_elements and then click by element_id with exact coordinates.
+_VIEW_LOCK = threading.Lock()
+_LAST_VIEW = None
 
 # pyautogui and pyperclip are imported on first USE, not at launch — see
 # core/lazyimport.py for why and for what stays the same. The flags still mean
@@ -197,13 +203,65 @@ def _smart_type(text: str, clear_first: bool = True) -> str:
     return f"Smart-typed: {text[:60]}{'…' if len(text) > 60 else ''}"
 
 
-def _click(x=None, y=None, button: str = "left", clicks: int = 1) -> str:
+def _click(x=None, y=None, button: str = "left", clicks: int = 1,
+           duration: float = 0.22) -> str:
     _require_pyautogui()
+    btn = (button or "left").lower().strip()
+    if btn not in ("left", "right", "middle"):
+        btn = "left"
+    clicks = max(1, min(3, int(clicks or 1)))
+    label = {1: "Clicked", 2: "Double-clicked", 3: "Triple-clicked"}.get(clicks, "Clicked")
     if x is not None and y is not None:
-        pyautogui.click(x, y, button=button, clicks=clicks)
-        return f"{'Double-c' if clicks == 2 else 'C'}licked ({x}, {y}) [{button}]"
-    pyautogui.click(button=button, clicks=clicks)
-    return f"Clicked at current position [{button}]"
+        ix, iy = _clamp_to_screen(int(x), int(y))
+        pyautogui.moveTo(ix, iy, duration=max(0.0, float(duration)))
+        time.sleep(0.04)
+        pyautogui.click(ix, iy, button=btn, clicks=clicks,
+                        interval=0.06 if clicks > 1 else 0.0)
+        return f"{label} ({ix}, {iy}) [{btn}]"
+    pyautogui.click(button=btn, clicks=clicks,
+                    interval=0.06 if clicks > 1 else 0.0)
+    cx, cy = pyautogui.position()
+    return f"{label} at current position ({cx}, {cy}) [{btn}]"
+
+
+def _hover(x=None, y=None, duration: float = 0.22) -> str:
+    _require_pyautogui()
+    if x is None or y is None:
+        cx, cy = pyautogui.position()
+        return f"Cursor is at ({cx}, {cy})"
+    ix, iy = _clamp_to_screen(int(x), int(y))
+    pyautogui.moveTo(ix, iy, duration=max(0.0, float(duration)))
+    return f"Moved cursor to ({ix}, {iy})"
+
+
+def _cursor_pos() -> str:
+    _require_pyautogui()
+    cx, cy = pyautogui.position()
+    w, h = pyautogui.size()
+    return f"Cursor is at ({cx}, {cy}) on a {w}x{h} screen"
+
+
+def _clamp_to_screen(x: int, y: int) -> tuple[int, int]:
+    """Clamp logical coordinates to the virtual desktop bounds."""
+    try:
+        from core import screenview
+        vr = screenview.virtual_rect()
+        left = int(vr.get("left", 0))
+        top = int(vr.get("top", 0))
+        w = int(vr.get("width", 0))
+        h = int(vr.get("height", 0))
+        if w > 0 and h > 0:
+            return (
+                max(left, min(left + w - 1, int(x))),
+                max(top, min(top + h - 1, int(y))),
+            )
+    except Exception:
+        pass
+    try:
+        w, h = pyautogui.size()
+        return max(0, min(w - 1, int(x))), max(0, min(h - 1, int(y)))
+    except Exception:
+        return int(x), int(y)
 
 
 def _hotkey(*keys) -> str:
@@ -230,17 +288,20 @@ def _scroll(direction: str = "down", amount: int = 3) -> str:
     return f"Scrolled {direction} ×{amount}"
 
 
-def _move(x: int, y: int, duration: float = 0.3) -> str:
+def _move(x: int, y: int, duration: float = 0.25) -> str:
     _require_pyautogui()
-    pyautogui.moveTo(x, y, duration=duration)
-    return f"Mouse → ({x}, {y})"
+    ix, iy = _clamp_to_screen(int(x), int(y))
+    pyautogui.moveTo(ix, iy, duration=max(0.0, float(duration)))
+    return f"Mouse → ({ix}, {iy})"
 
 
-def _drag(x1: int, y1: int, x2: int, y2: int, duration: float = 0.5) -> str:
+def _drag(x1: int, y1: int, x2: int, y2: int, duration: float = 0.45) -> str:
     _require_pyautogui()
-    pyautogui.moveTo(x1, y1, duration=0.2)
-    pyautogui.dragTo(x2, y2, duration=duration, button="left")
-    return f"Dragged ({x1},{y1}) → ({x2},{y2})"
+    sx, sy = _clamp_to_screen(int(x1), int(y1))
+    ex, ey = _clamp_to_screen(int(x2), int(y2))
+    pyautogui.moveTo(sx, sy, duration=0.2)
+    pyautogui.dragTo(ex, ey, duration=max(0.1, float(duration)), button="left")
+    return f"Dragged ({sx},{sy}) → ({ex},{ey})"
 
 
 def _clipboard_get() -> str:
@@ -460,33 +521,157 @@ def _close_app(app_name: str, confirmed_index: int | None = None) -> str:
     )
 
 
-def _screen_find(description: str) -> tuple[int, int] | None:
+def _norm_to_logical(nx: float, ny: float, monitor: dict) -> tuple[int, int]:
+    """Convert normalized 0..1000 image coordinates to logical desktop coords."""
+    left = float(monitor.get("left", 0))
+    top = float(monitor.get("top", 0))
+    w = max(1.0, float(monitor.get("width", 1920)))
+    h = max(1.0, float(monitor.get("height", 1080)))
+    nx = max(0.0, min(1000.0, float(nx)))
+    ny = max(0.0, min(1000.0, float(ny)))
+    return int(round(left + (nx / 1000.0) * w)), int(round(top + (ny / 1000.0) * h))
+
+
+def _annotate_grid(image):
+    """Overlay a subtle 0..1000 reference grid so vision models localize accurately."""
+    try:
+        from PIL import ImageDraw
+        annotated = image.copy().convert("RGBA")
+        overlay = image.copy().convert("RGBA")
+        overlay.putalpha(0)
+        draw = ImageDraw.Draw(overlay)
+        w, h = annotated.size
+        for frac in range(100, 1000, 100):
+            gx = int(round(w * frac / 1000.0))
+            gy = int(round(h * frac / 1000.0))
+            alpha = 68 if frac % 200 == 0 else 34
+            draw.line([(gx, 0), (gx, h)], fill=(0, 220, 255, alpha), width=1)
+            draw.line([(0, gy), (w, gy)], fill=(0, 220, 255, alpha), width=1)
+            if frac % 200 == 0:
+                draw.text((gx + 3, 2), str(frac), fill=(0, 240, 255, 190))
+                draw.text((3, gy + 2), str(frac), fill=(0, 240, 255, 190))
+        return annotated.alpha_composite(overlay).convert("RGB")
+    except Exception:
+        return image.convert("RGB")
+
+
+def _get_fresh_view(budget_s: float = 2.0):
+    """Capture a fresh accessibility-tree View and cache it for element_id clicks."""
+    global _LAST_VIEW
+    try:
+        from core import screenview
+        view = screenview.look(budget_s=budget_s, allow_ocr=False)
+        with _VIEW_LOCK:
+            _LAST_VIEW = view
+        return view
+    except Exception as e:
+        print(f"[ComputerControl] ⚠️ screenview.look failed: {e}")
+        return None
+
+
+def _list_elements(filter_text: str = "", role: str = "", limit: int = 40) -> str:
+    """List interactable UI elements in the active window with exact IDs & coords."""
+    view = _get_fresh_view()
+    if view is None:
+        return outcome.failed("list_elements", "could not inspect the active window")
+    if view.degraded and not view.elements:
+        reason = view.reason or "active window did not expose accessibility elements"
+        return f"No accessibility elements found ({view.app or 'unknown'}: {reason}). Try screen_click with a description."
+
+    matches = view.find(
+        text=filter_text or "",
+        role=role or "",
+        interactable_only=True,
+        limit=max(1, min(80, int(limit or 40))),
+    )
+    if not matches:
+        matches = view.find(
+            text=filter_text or "",
+            role=role or "",
+            interactable_only=False,
+            limit=max(1, min(40, int(limit or 40))),
+        )
+    if not matches:
+        return f"No elements matched '{filter_text}' in {view.app or 'active window'} ('{view.title[:60]}')."
+
+    lines = [
+        f"Window: {view.app or 'unknown'} — '{view.title[:70]}' ({len(matches)} shown, source={view.source}):"
+    ]
+    for el in matches:
+        cx, cy = el.center
+        label = (el.label or "").replace("\n", " ").strip()[:60]
+        if label:
+            lines.append(f"  #{el.eid} [{el.role}] '{label}' at ({cx},{cy})")
+        else:
+            lines.append(f"  #{el.eid} [{el.role}] at ({cx},{cy})")
+    return "\n".join(lines)
+
+
+def _find_by_element_id(element_id: int):
+    """Look up an Element by ID from the most recent cached View."""
+    with _VIEW_LOCK:
+        view = _LAST_VIEW
+    if view is None:
+        return None
+    return view.by_id(int(element_id))
+
+
+def _find_by_accessibility(description: str, role: str = ""):
+    """Try to find an exact UI control in the foreground window's accessibility tree."""
+    desc = (description or "").strip()
+    if not desc:
+        return None
+    try:
+        from core import screenview
+        view = _get_fresh_view(budget_s=1.8)
+        if view is None or view.degraded or not view.elements:
+            return None
+        # Skip scanning POWER's own window so "click Start" / "click Chrome"
+        # falls through to the desktop-wide vision locator.
+        if view.pid and screenview.is_own_pid(view.pid):
+            return None
+        el = view.first(desc, role=role or "", interactable_only=True)
+        if el is None:
+            el = view.first(desc, role=role or "", interactable_only=False)
+        if el is not None and el.enabled and el.width >= 2 and el.height >= 2:
+            return el
+    except Exception as e:
+        print(f"[ComputerControl] ⚠️ accessibility lookup failed: {e}")
+    return None
+
+
+def _screen_find_vision(description: str, monitor: dict | None = None) -> tuple[int, int] | None:
+    """DPI-safe vision fallback: asks Gemini for 0..1000 coords on a gridded capture."""
     api_key = _get_api_key()
     if not api_key:
         print("[ComputerControl] ⚠️ No API key for screen_find")
         return None
 
     try:
-        from google import genai
         from google.genai import types as gtypes
+        from PIL import Image
+        from core import gemini, screenview
 
-        _require_pyautogui()
-        w, h  = pyautogui.size()
-        img   = pyautogui.screenshot()
-        buf   = io.BytesIO()
-        img.save(buf, format="PNG")
+        image, mon, _px = screenview.capture(monitor=monitor)
+        # Keep the image crisp enough for icons/text while keeping latency low.
+        image.thumbnail((1280, 720), Image.BILINEAR)
+        gridded = _annotate_grid(image)
+        buf = io.BytesIO()
+        gridded.save(buf, format="JPEG", quality=85, optimize=False)
         image_bytes = buf.getvalue()
 
         prompt = (
-            f"This is a screenshot of a {w}×{h} pixel screen. "
-            f"Locate the UI element described as: '{description}'. "
-            f"Reply with ONLY the center coordinates as: x,y "
-            f"If the element is not visible, reply: NOT_FOUND"
+            "Locate the UI element described as: "
+            f"'{description}'.\n"
+            "The screenshot has a faint cyan coordinate grid from 0 to 1000 on both axes "
+            "(left edge x=0, right edge x=1000, top edge y=0, bottom edge y=1000).\n"
+            "Reply with ONLY JSON for the center of that element: "
+            '{"x": 500, "y": 500}\n'
+            'If it is not visible, reply ONLY: {"found": false}'
         )
 
-        from core import gemini
         response = gemini.call(
-            [gtypes.Part.from_bytes(data=image_bytes, mime_type="image/png"), prompt],
+            [gtypes.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"), prompt],
             tier=gemini.FAST, timeout_ms=20_000,
         )
         if response is None:
@@ -496,14 +681,84 @@ def _screen_find(description: str) -> tuple[int, int] | None:
         if "NOT_FOUND" in text.upper():
             return None
 
-        match = re.search(r"(\d+)\s*,\s*(\d+)", text)
+        data = gemini.parse_json(text, default=None)
+        if isinstance(data, dict):
+            if data.get("found") is False:
+                return None
+            if "x" in data and "y" in data:
+                return _norm_to_logical(float(data["x"]), float(data["y"]), mon)
+
+        match = re.search(r"(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)", text)
         if match:
-            return int(match.group(1)), int(match.group(2))
+            return _norm_to_logical(float(match.group(1)), float(match.group(2)), mon)
 
     except Exception as e:
-        print(f"[ComputerControl] ⚠️ screen_find failed: {e}")
+        print(f"[ComputerControl] ⚠️ screen_find vision failed: {e}")
 
     return None
+
+
+def _resolve_screen_target(description: str, role: str = "") -> tuple[int, int, str, str] | None:
+    """Resolve a natural-language UI target -> (logical_x, logical_y, source, label).
+
+    1. Tries OS accessibility tree (exact, local, zero API cost).
+    2. Falls back to gridded 0..1000 vision localization (handles taskbar, desktop,
+       canvas apps, games, and background windows across any DPI scaling).
+    """
+    el = _find_by_accessibility(description, role=role)
+    if el is not None:
+        cx, cy = el.center
+        return int(cx), int(cy), "accessibility", el.label or description
+    coords = _screen_find_vision(description)
+    if coords is not None:
+        return int(coords[0]), int(coords[1]), "vision", description
+    return None
+
+
+def _screen_find(description: str) -> tuple[int, int] | None:
+    hit = _resolve_screen_target(description)
+    return (hit[0], hit[1]) if hit is not None else None
+
+
+def _act_on_element(el, action: str = "click", button: str = "left", clicks: int = 1) -> str:
+    """Click or hover an Element returned by screenview, with clear outcome text."""
+    try:
+        from core import screenact
+        if action == "hover":
+            res = screenact.hover(el)
+        else:
+            res = screenact.click(el, button=button, clicks=clicks)
+        if res.ok:
+            cx, cy = res.point
+            verb = "Hovered" if action == "hover" else {1: "Clicked", 2: "Double-clicked", 3: "Triple-clicked"}.get(clicks, "Clicked")
+            return f"{verb} '{el.label}' at ({cx}, {cy}) [accessibility]"
+        # If the control genuinely cannot be clicked (disabled/offscreen), say so.
+        return f"Could not {action} '{el.label}': {res.error}"
+    except Exception as e:
+        print(f"[ComputerControl] ⚠️ screenact failed ({e}), falling back to pyautogui")
+        cx, cy = el.center
+        if action == "hover":
+            return _hover(cx, cy)
+        return _click(cx, cy, button=button, clicks=clicks)
+
+
+def _act_on_description(description: str, *, role: str = "", button: str = "left",
+                        clicks: int = 1, hover_only: bool = False) -> str:
+    """Find a visible UI element by name/description and move the cursor + act."""
+    desc = (description or "").strip()
+    if not desc:
+        return "No element description given."
+    el = _find_by_accessibility(desc, role=role)
+    if el is not None:
+        return _act_on_element(el, action="hover" if hover_only else "click",
+                               button=button, clicks=clicks)
+    coords = _screen_find_vision(desc)
+    if coords is None:
+        return f"Element not found on screen: '{desc}'"
+    if hover_only:
+        return f"{_hover(coords[0], coords[1])} for '{desc}' [vision]"
+    res = _click(coords[0], coords[1], button=button, clicks=clicks)
+    return f"{res} for '{desc}' [vision]"
 
 def computer_control(
     parameters: dict,
@@ -578,16 +833,56 @@ def computer_control(
                 clear_first=params.get("clear_first", True),
             )
 
-        if action in ("click", "left_click"):
-            return _click(params.get("x"), params.get("y"), "left", 1)
+        if action in ("click", "left_click", "double_click", "right_click", "middle_click", "triple_click"):
+            btn = params.get("button") or ("right" if action == "right_click" else "middle" if action == "middle_click" else "left")
+            clicks = 2 if action == "double_click" else 3 if action == "triple_click" else int(params.get("clicks", 1) or 1)
+            el_id = params.get("element_id")
+            if el_id is not None:
+                el = _find_by_element_id(int(el_id))
+                if el is None:
+                    return f"Element #{el_id} not found — call list_elements first."
+                return _act_on_element(el, action="click", button=btn, clicks=clicks)
+            desc = (params.get("description") or "").strip()
+            if desc and params.get("x") is None and params.get("y") is None:
+                return _act_on_description(desc, role=params.get("role", ""), button=btn, clicks=clicks)
+            return _click(params.get("x"), params.get("y"), btn, clicks)
 
-        if action == "double_click":
-            return _click(params.get("x"), params.get("y"), "left", 2)
+        if action == "click_element":
+            el_id = params.get("element_id")
+            if el_id is None:
+                return "No element_id specified — call list_elements first."
+            el = _find_by_element_id(int(el_id))
+            if el is None:
+                return f"Element #{el_id} not found — call list_elements first."
+            btn = params.get("button") or "left"
+            clicks = max(1, min(3, int(params.get("clicks", 1) or 1)))
+            return _act_on_element(el, action="click", button=btn, clicks=clicks)
 
-        if action == "right_click":
-            return _click(params.get("x"), params.get("y"), "right", 1)
+        if action in ("hover", "screen_hover"):
+            el_id = params.get("element_id")
+            if el_id is not None:
+                el = _find_by_element_id(int(el_id))
+                if el is None:
+                    return f"Element #{el_id} not found — call list_elements first."
+                return _act_on_element(el, action="hover")
+            desc = (params.get("description") or "").strip()
+            if desc and params.get("x") is None and params.get("y") is None:
+                return _act_on_description(desc, role=params.get("role", ""), hover_only=True)
+            return _hover(params.get("x"), params.get("y"))
+
+        if action == "cursor_pos":
+            return _cursor_pos()
+
+        if action in ("list_elements", "inspect_screen", "screen_elements"):
+            return _list_elements(
+                filter_text=params.get("description") or params.get("text") or "",
+                role=params.get("role", ""),
+                limit=int(params.get("amount", 40) or 40),
+            )
 
         if action == "move":
+            if params.get("description") and params.get("x") is None and params.get("y") is None:
+                return _act_on_description(params.get("description", ""), role=params.get("role", ""), hover_only=True)
             return _move(int(params.get("x", 0)), int(params.get("y", 0)))
 
         if action == "drag":
@@ -620,17 +915,32 @@ def computer_control(
             return _screenshot(params.get("path"))
 
         if action == "screen_find":
-            coords = _screen_find(params.get("description", ""))
-            return f"{coords[0]},{coords[1]}" if coords else "NOT_FOUND"
+            hit = _resolve_screen_target(params.get("description", ""), role=params.get("role", ""))
+            return f"{hit[0]},{hit[1]} [{hit[2]}: {hit[3]}]" if hit else "NOT_FOUND"
 
         if action == "screen_click":
-            desc   = params.get("description", "")
-            coords = _screen_find(desc)
-            if coords:
-                time.sleep(0.2)
-                _click(x=coords[0], y=coords[1])
-                return f"Clicked '{desc}' at {coords}"
-            return f"Element not found on screen: '{desc}'"
+            return _act_on_description(
+                params.get("description", ""),
+                role=params.get("role", ""),
+                button=params.get("button") or "left",
+                clicks=max(1, min(3, int(params.get("clicks", 1) or 1))),
+            )
+
+        if action == "screen_double_click":
+            return _act_on_description(
+                params.get("description", ""),
+                role=params.get("role", ""),
+                button="left",
+                clicks=2,
+            )
+
+        if action == "screen_right_click":
+            return _act_on_description(
+                params.get("description", ""),
+                role=params.get("role", ""),
+                button="right",
+                clicks=1,
+            )
 
         if action == "wait":
             secs = float(params.get("seconds", 1.0))
@@ -676,8 +986,19 @@ def computer_control(
 TOOL = {
     "name": "computer_control",
     "description": (
-        "Direct computer control: type, click, hotkeys, scroll, move mouse, "
-        "screenshots, find elements on screen, and CLOSE an application. "
+        "Full mouse, cursor, keyboard, and screen control. You CAN move the "
+        "cursor, click, double-click, right-click, middle-click, hover, drag, "
+        "scroll, type, press hotkeys, take screenshots, inspect clickable UI "
+        "elements, and CLOSE a named application. "
+        "When the user says 'click <thing>' or 'click that', call "
+        "action='screen_click' with description='<button/icon/link/item>' — it "
+        "checks the exact OS accessibility tree first and falls back to DPI-safe "
+        "vision localization for taskbar icons, desktop items, or canvas apps. "
+        "To inspect all clickable controls first, call action='list_elements', "
+        "then click one exactly with action='click_element' and its element_id. "
+        "Use action='click' with no coordinates to click right where the cursor "
+        "currently is, or pass x/y to click a coordinate, or cursor_pos to read "
+        "where the cursor is. "
         "Use action='close_app' with 'app_name' whenever the user asks to "
         "close, quit or exit a program - 'close Spotify', 'quit Chrome'. "
         "Always name the application in 'app_name'; there is no action that "
@@ -691,14 +1012,21 @@ TOOL = {
     # Used in place of `description` only when a small model is on a tool
     # budget - Gemini still gets the full text. See providers/schema.py.
     "brief": (
-        "Controls the computer: type, click, hotkeys, scroll, screenshots, and close_app to close a named application (put its name in 'app_name'). Use open_app to open one."
+        "Full cursor & keyboard control: screen_click/screen_double_click/screen_right_click (by description), list_elements + click_element, click/hover/move/drag, cursor_pos, type, hotkeys, scroll, screenshot, and close_app."
     ),
     "parameters": {
         "type": "OBJECT",
         "properties": {
             "action": {
                 "type": "STRING",
-                "description": "type | smart_type | click | double_click | right_click | hotkey | press | scroll | move | copy | paste | screenshot | wait | clear_field | focus_window | close_app | screen_find | screen_click | random_data | user_data"
+                "description": (
+                    "screen_click | screen_double_click | screen_right_click | "
+                    "screen_hover | screen_find | list_elements | click_element | "
+                    "click | double_click | right_click | middle_click | triple_click | "
+                    "hover | move | drag | cursor_pos | type | smart_type | hotkey | "
+                    "press | scroll | copy | paste | screenshot | wait | clear_field | "
+                    "focus_window | close_app | random_data | user_data"
+                )
             },
             "app_name": {
                 "type": "STRING",
@@ -718,15 +1046,47 @@ TOOL = {
             },
             "text": {
                 "type": "STRING",
-                "description": "Text to type or paste"
+                "description": "Text to type or paste (or optional filter text for list_elements)"
             },
             "x": {
                 "type": "INTEGER",
-                "description": "X coordinate"
+                "description": "X logical screen coordinate"
             },
             "y": {
                 "type": "INTEGER",
-                "description": "Y coordinate"
+                "description": "Y logical screen coordinate"
+            },
+            "x1": {
+                "type": "INTEGER",
+                "description": "Start X coordinate for drag"
+            },
+            "y1": {
+                "type": "INTEGER",
+                "description": "Start Y coordinate for drag"
+            },
+            "x2": {
+                "type": "INTEGER",
+                "description": "End X coordinate for drag"
+            },
+            "y2": {
+                "type": "INTEGER",
+                "description": "End Y coordinate for drag"
+            },
+            "button": {
+                "type": "STRING",
+                "description": "Mouse button: left | right | middle"
+            },
+            "clicks": {
+                "type": "INTEGER",
+                "description": "Number of clicks (1, 2, or 3)"
+            },
+            "element_id": {
+                "type": "INTEGER",
+                "description": "Element ID (#) returned by list_elements"
+            },
+            "role": {
+                "type": "STRING",
+                "description": "Optional control role filter: button | link | edit | menuitem | tab | checkbox | listitem"
             },
             "keys": {
                 "type": "STRING",
@@ -742,7 +1102,7 @@ TOOL = {
             },
             "amount": {
                 "type": "INTEGER",
-                "description": "Scroll amount (default: 3)"
+                "description": "Scroll amount (default: 3) or max items for list_elements"
             },
             "seconds": {
                 "type": "NUMBER",
@@ -754,7 +1114,7 @@ TOOL = {
             },
             "description": {
                 "type": "STRING",
-                "description": "Element description for screen_find/screen_click"
+                "description": "Natural-language element description for screen_click/screen_find/screen_hover/click"
             },
             "type": {
                 "type": "STRING",

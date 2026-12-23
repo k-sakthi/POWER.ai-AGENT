@@ -1,162 +1,192 @@
 """
-Local wake-word detection for POWER ("Hey Jarvis").
+Local wake-word detection for POWER ("Hello Power").
 
 Design goals:
-  • ZERO cost when the feature is off — openwakeword is imported ONLY inside
-    start()/install helpers, never at module load. If the user never enables
-    wake word, none of this touches the app.
+  • ZERO cost when the feature is off — vosk is imported ONLY inside start(),
+    never at module load.
   • ZERO latency on the audio path — the microphone callback only ever does a
-    cheap, non-blocking queue push (feed()); the actual model inference runs in
-    this module's own background thread, so the real-time audio thread and the
-    Gemini stream are never slowed.
-  • Fully local & offline — audio fed here never leaves the machine; there is no
-    network call except the one-time model download the user triggers from the UI.
-
-openwakeword ships small ONNX models (a few MB each) and runs comfortably on a
-CPU. The pretrained wake phrase used here is "Hey Jarvis".
+    cheap, non-blocking queue push (feed()); inference runs in this module's
+    own background thread.
+  • Exact custom phrase — uses Vosk's constrained grammar mode
+    ``["hello power", "[unk]"]`` so it runs 100% offline on CPU with very low
+    false positives and without needing a custom-trained neural wake model.
 """
 from __future__ import annotations
 
+import json
 import queue
+import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
+import time
+import urllib.request
+import zipfile
 from pathlib import Path
 from typing import Callable
 
-# Pretrained openwakeword model that listens for "Hey Jarvis".
-WAKE_MODEL = "hey_jarvis"
-# Score in [0,1]; above this counts as a detection. Tunable per environment.
-DEFAULT_THRESHOLD = 0.5
-# Mic frames arrive at 16 kHz int16; this is just the detector's input rate.
+# User-facing wake phrase.
+WAKE_PHRASE = "Hello Power"
+WAKE_GRAMMAR = '["hello power", "[unk]"]'
+_WAKE_RE = re.compile(r"\bhello\s+power\b", re.IGNORECASE)
+
+# Small offline English Vosk model (~40 MB zip, ~68 MB extracted).
+MODEL_NAME = "vosk-model-small-en-us-0.15"
+MODEL_URL = f"https://alphacephei.com/vosk/models/{MODEL_NAME}.zip"
+MODEL_DIR = Path.home() / ".cache" / "power_vosk" / MODEL_NAME
+
+# Mic frames arrive at 16 kHz int16 mono.
 SAMPLE_RATE = 16000
+# Prevent one utterance from triggering twice in a row.
+COOLDOWN_SEC = 2.5
+
+
+def matches_wake_phrase(text: str) -> bool:
+    """Return True when transcript text contains the exact wake phrase."""
+    if not text:
+        return False
+    return _WAKE_RE.search(text.strip()) is not None
 
 
 def is_installed() -> bool:
-    """True if the openwakeword package is importable (no model check)."""
+    """True if the vosk package is importable (no model check)."""
     try:
         import importlib.util
-        return importlib.util.find_spec("openwakeword") is not None
+        return importlib.util.find_spec("vosk") is not None
     except Exception:
         return False
 
 
 def is_ready() -> bool:
-    """True if openwakeword is installed AND its model files are present on disk.
+    """True if vosk is installed AND the local English model is present on disk.
 
-    This is a cheap, DETERMINISTIC file-existence check. It deliberately does NOT
-    construct a Model to probe readiness — doing that is slow and, worse, can clash
-    with the detector's own Model when it's already running, which intermittently
-    returned False and made the UI flicker to 'not downloaded'. Never raises.
+    Cheap, deterministic file check — never constructs a Model or hits the network.
     """
     if not is_installed():
         return False
     try:
-        import openwakeword
-        models_dir = Path(openwakeword.__file__).resolve().parent / "resources" / "models"
-        if not models_dir.is_dir():
-            return False
-        has_wake = (any(models_dir.glob(f"{WAKE_MODEL}*.onnx"))
-                    or any(models_dir.glob(f"{WAKE_MODEL}*.tflite")))
-        has_mel = (any(models_dir.glob("melspectrogram*.onnx"))
-                   or any(models_dir.glob("melspectrogram*.tflite")))
-        has_emb = (any(models_dir.glob("embedding_model*.onnx"))
-                   or any(models_dir.glob("embedding_model*.tflite")))
-        return bool(has_wake and has_mel and has_emb)
+        return (MODEL_DIR / "am" / "final.mdl").is_file() or (MODEL_DIR / "conf" / "model.conf").is_file()
     except Exception:
         return False
 
 
-def install_and_download(logger: Callable[[str], None] = print,
-                         notify: Callable[[str], None] | None = None) -> tuple[bool, str]:
-    """
-    One-click setup for the UI button: pip-install openwakeword if missing, then
-    download the wake model. Returns (ok, message). Never raises — every failure
-    is reported through the returned message and the logger.
+def install_and_download(
+    logger: Callable[[str], None] = print,
+    notify: Callable[[str], None] | None = None,
+) -> tuple[bool, str]:
+    """One-click setup: install vosk if missing and download the small model.
+
+    Returns ``(ok, message)``. Never raises.
     """
     _tell = notify or (lambda _msg: None)
     try:
         if not is_installed():
-            logger("Wake word: installing openwakeword (one-time)…")
-            _tell("Wake word: installing openwakeword (one-time)…")
+            logger("Wake word: installing vosk (one-time)…")
+            _tell("Wake word: installing vosk (one-time)…")
             r = subprocess.run(
-                [sys.executable, "-m", "pip", "install", "openwakeword"],
-                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                [sys.executable, "-m", "pip", "install", "vosk"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
             )
             if r.returncode != 0:
                 tail = (r.stderr or r.stdout or "").strip().splitlines()[-1:] or [""]
                 return False, f"pip install failed: {tail[0][:160]}"
-        # Download the pretrained melspectrogram/embedding + wake models.
-        logger("Wake word: downloading models…")
-        _tell("Wake word: downloading models…")
-        try:
-            import openwakeword.utils as _u
-            try:
-                _u.download_models([WAKE_MODEL])
-            except TypeError:
-                _u.download_models()   # older signature downloads the default set
-        except Exception as e:
-            return False, f"model download failed: {e}"
+
+        if not ((MODEL_DIR / "am" / "final.mdl").is_file() or (MODEL_DIR / "conf" / "model.conf").is_file()):
+            logger(f"Wake word: downloading {MODEL_NAME} (~40 MB)…")
+            _tell(f"Wake word: downloading {MODEL_NAME} (~40 MB)…")
+            cache_root = MODEL_DIR.parent
+            cache_root.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=str(cache_root)) as tmp_dir:
+                zip_path = Path(tmp_dir) / f"{MODEL_NAME}.zip"
+                urllib.request.urlretrieve(MODEL_URL, zip_path)
+                logger("Wake word: extracting model…")
+                _tell("Wake word: extracting model…")
+                with zipfile.ZipFile(zip_path, "r") as zf:
+                    zf.extractall(tmp_dir)
+                extracted = Path(tmp_dir) / MODEL_NAME
+                if not extracted.is_dir():
+                    return False, "downloaded archive did not contain the expected model folder."
+                if MODEL_DIR.exists():
+                    shutil.rmtree(MODEL_DIR, ignore_errors=True)
+                shutil.move(str(extracted), str(MODEL_DIR))
 
         if not is_ready():
-            return False, "installed, but the wake model could not be loaded."
-        logger("Wake word: ready.")
-        return True, "Wake word installed and ready."
+            return False, "installed, but the wake model could not be verified."
+        logger(f"Wake word: ready — say '{WAKE_PHRASE}'.")
+        return True, f"Wake word ready — say '{WAKE_PHRASE}'."
     except Exception as e:
         return False, f"setup error: {e}"
 
 
 class WakeWordDetector:
-    """
-    Runs the wake model in a dedicated thread. The mic thread calls feed() with
-    raw int16 frames; detections invoke on_detect() (called from this thread —
-    the callback must marshal to whatever loop/UI it needs).
+    """Offline keyword detector listening for 'Hello Power' in a background thread.
+
+    The mic callback calls ``feed(frame_int16)`` with 16 kHz mono int16 frames;
+    detections invoke ``on_detect()`` on this detector's worker thread.
     """
 
-    def __init__(self, on_detect: Callable[[], None],
-                 threshold: float = DEFAULT_THRESHOLD,
-                 logger: Callable[[str], None] = print,
-                 notify: Callable[[str], None] | None = None):
+    def __init__(
+        self,
+        on_detect: Callable[[], None],
+        threshold: float = 0.5,  # kept for backwards compatibility with callers
+        logger: Callable[[str], None] = print,
+        notify: Callable[[str], None] | None = None,
+    ) -> None:
         self._on_detect = on_detect
         self._threshold = threshold
-        self._logger    = logger
-        # See PluginRegistry: `logger` is the console and gets everything,
-        # `notify` is the activity log and gets only what the user must act on.
-        self._notify    = notify or (lambda _msg: None)
-        self._queue: queue.Queue = queue.Queue(maxsize=50)
+        self._logger = logger
+        self._notify = notify or (lambda _msg: None)
+        self._queue: queue.Queue = queue.Queue(maxsize=64)
         self._thread: threading.Thread | None = None
         self._running = False
         self._model = None
+        self._rec = None
         self._ready = False
         self._reset_pending = False
+        self._last_fire = 0.0
 
     def start(self) -> bool:
-        """Load the model and spawn the inference thread. Returns True on success.
-        Safe to call again — a no-op if already running. Never raises."""
+        """Load the Vosk model and spawn the listener thread. Never raises."""
         if self._running:
             return True
+        if not is_ready():
+            self._logger("Wake word: vosk model not ready yet.")
+            return False
         try:
-            from openwakeword.model import Model
-            self._model = Model(wakeword_models=[WAKE_MODEL], inference_framework="onnx")
+            from vosk import KaldiRecognizer, Model, SetLogLevel
+
+            try:
+                SetLogLevel(-1)
+            except Exception:
+                pass
+            self._model = Model(str(MODEL_DIR))
+            self._rec = KaldiRecognizer(self._model, SAMPLE_RATE, WAKE_GRAMMAR)
         except Exception as e:
             self._logger(f"Wake word: could not load model — {e}")
             self._notify("Wake word unavailable — use the WAKE NOW button.")
             self._model = None
+            self._rec = None
             return False
+
         self._running = True
         self._ready = True
         self._thread = threading.Thread(target=self._loop, daemon=True, name="WakeWordThread")
         self._thread.start()
-        self._logger("Wake word: listening for 'Hey Jarvis'.")
+        self._logger(f"Wake word: listening for '{WAKE_PHRASE}'.")
         return True
 
     def stop(self) -> None:
         self._running = False
-        # unblock the thread if it's waiting on the queue
         try:
             self._queue.put_nowait(None)
         except Exception:
             pass
+        self._rec = None
         self._model = None
         self._ready = False
 
@@ -165,64 +195,30 @@ class WakeWordDetector:
         return self._ready
 
     def reset(self) -> None:
-        """Forget what was heard so far — call it when the assistant goes to sleep.
-        Done on the detector's own thread, which is the only one that touches
-        the model."""
+        """Clear recognizer state on the detector's own thread."""
         self._reset_pending = True
 
-    def _reset_model(self) -> None:
-        # The model keeps its recent audio features and scores. Left alone, one
-        # "Hey Jarvis" fired a dozen times in a row (measured: 12), and audio
-        # from before the assistant woke was still in there when it went back
-        # to sleep — so it could wake again on words said minutes earlier.
+    def _reset_recognizer(self) -> None:
         try:
-            self._model.reset()
+            if self._rec is not None:
+                self._rec.Reset()
         except Exception:
             pass
 
     def feed(self, frame_int16) -> None:
-        """Called from the mic callback (real-time thread). Must stay cheap and
-        never block — the frame is copied and dropped if the queue is backed up."""
+        """Cheap non-blocking push from the real-time microphone callback."""
         if not self._running:
             return
         try:
-            # frame_int16 is a numpy int16 array (possibly 2-D mono) — flatten to 1-D
-            data = frame_int16[:, 0].copy() if getattr(frame_int16, "ndim", 1) > 1 else frame_int16.copy()
+            import numpy as np
+
+            arr = frame_int16[:, 0] if getattr(frame_int16, "ndim", 1) > 1 else frame_int16
+            data = np.asarray(arr, dtype=np.int16).tobytes()
             self._queue.put_nowait(data)
         except queue.Full:
             pass
         except Exception:
             pass
-
-    def _loop(self) -> None:
-        import numpy as np
-        while self._running:
-            try:
-                frame = self._queue.get()
-                if frame is None or not self._running:
-                    break
-                if self._reset_pending:
-                    self._reset_pending = False
-                    self._reset_model()
-                scores = self._model.predict(np.asarray(frame, dtype=np.int16))
-                score = 0.0
-                if isinstance(scores, dict):
-                    # match the jarvis model regardless of exact key suffix
-                    for k, v in scores.items():
-                        if "jarvis" in k.lower():
-                            score = max(score, float(v))
-                    if score == 0.0 and scores:
-                        score = max(float(v) for v in scores.values())
-                if score >= self._threshold:
-                    # drain any backlog and clear the model, so one utterance is one wake
-                    self._drain()
-                    self._reset_model()
-                    try:
-                        self._on_detect()
-                    except Exception as e:
-                        self._logger(f"Wake word: on_detect error — {e}")
-            except Exception as e:
-                self._logger(f"Wake word: inference error — {e}")
 
     def _drain(self) -> None:
         try:
@@ -230,3 +226,43 @@ class WakeWordDetector:
                 self._queue.get_nowait()
         except Exception:
             pass
+
+    def _check_text(self, text: str) -> bool:
+        if not matches_wake_phrase(text):
+            return False
+        now = time.monotonic()
+        if now - self._last_fire < COOLDOWN_SEC:
+            return False
+        self._last_fire = now
+        return True
+
+    def _loop(self) -> None:
+        while self._running:
+            try:
+                chunk = self._queue.get()
+                if chunk is None or not self._running:
+                    break
+                if self._reset_pending:
+                    self._reset_pending = False
+                    self._reset_recognizer()
+                rec = self._rec
+                if rec is None:
+                    break
+
+                matched = False
+                if rec.AcceptWaveform(chunk):
+                    res = json.loads(rec.Result() or "{}")
+                    matched = self._check_text(res.get("text", ""))
+                else:
+                    pres = json.loads(rec.PartialResult() or "{}")
+                    matched = self._check_text(pres.get("partial", ""))
+
+                if matched:
+                    self._drain()
+                    self._reset_recognizer()
+                    try:
+                        self._on_detect()
+                    except Exception as e:
+                        self._logger(f"Wake word: on_detect error — {e}")
+            except Exception as e:
+                self._logger(f"Wake word: inference error — {e}")

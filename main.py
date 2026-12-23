@@ -793,7 +793,7 @@ class JarvisLive:
         return True
 
     def _on_wake_detected(self) -> None:
-        """Called from the detector thread when 'Hey Jarvis' is heard."""
+        """Called from the detector thread when 'Hello Power' is heard."""
         self.wake(reason="wake word")
 
     def wake(self, reason: str = "wake word") -> None:
@@ -814,7 +814,7 @@ class JarvisLive:
             detector.reset()        # nothing heard before sleeping may wake it again
         self.set_speaking(False)
         self.ui.set_state("SLEEPING")
-        self.ui.write_log(f"SYS: Sleeping — {reason}. Say 'Hey Jarvis' to wake me.")
+        self.ui.write_log(f"SYS: Sleeping — {reason}. Say 'Hello Power' to wake me.")
 
     async def _run_sleep_watch(self) -> None:
         """Auto-sleep after the configured silence window (wake-word mode only)."""
@@ -1224,9 +1224,9 @@ class JarvisLive:
             return
         # Respect wake-word sleep: a typed command must not be answered while
         # asleep either (the sleep gate is not just for the mic). Wake first with
-        # "Hey Jarvis" or the WAKE NOW button.
+        # "Hello Power" or the WAKE NOW button.
         if self._wake_enabled and not self._awake:
-            self.ui.write_log("SYS: I'm asleep — say 'Hey Jarvis' or tap WAKE NOW first.")
+            self.ui.write_log("SYS: I'm asleep — say 'Hello Power' or tap WAKE NOW first.")
             return
         asyncio.run_coroutine_threadsafe(
             self.session.send_client_content(
@@ -2235,22 +2235,30 @@ class JarvisLive:
                     shown on the UI content panel. Waits for turn_complete event
                     instead of a fixed sleep so there is no unnecessary gap.
         """
-        memory   = load_memory()
-        identity = memory.get("identity", {})
+        memory      = load_memory()
+        identity    = memory.get("identity", {})
+        preferences = memory.get("preferences", {})
+        notes       = memory.get("notes", {})
 
-        def _val(k: str) -> str:
-            e = identity.get(k, {})
+        def _val(k: str, section: dict | None = None) -> str:
+            src = identity if section is None else section
+            e = src.get(k, {})
             return (e.get("value", "") if isinstance(e, dict) else str(e)).strip()
 
         lang = _val("language")
         name = _val("name")
-        time_str = datetime.now().strftime("%H:%M")
+        now  = datetime.now()
+        time_str = now.strftime("%I:%M %p").lstrip("0") or now.strftime("%H:%M")
+
+        # Honour the user's saved greeting template (replace ____ or {time}).
+        greeting_tpl = _val("greeting_preference", preferences) or _val("greeting_preference", notes)
+        news_pref    = _val("news_briefing_preference", preferences).lower()
 
         # What the briefing covers is the routine's to say (core/routines): the
         # news and its topic, and anything the user added to it. No options is
-        # the briefing as it always was.
+        # the briefing as it always was, unless memory explicitly disables news.
         options   = options or {}
-        want_news = options.get("news", True) is not False
+        want_news = (options.get("news", True) is not False) and (news_pref != "never")
         topic     = str(options.get("news_topic") or "").strip() or "top world news today"
         extra     = str(options.get("extra") or "").strip()
 
@@ -2275,7 +2283,7 @@ class JarvisLive:
         # Inject last session context if available — pop removes it so it's never repeated
         last = await asyncio.to_thread(pop_last_session)
         session_clause = ""
-        if last:
+        if last and not greeting_tpl:
             try:
                 _delta = (datetime.now() - datetime.strptime(last["date"], "%Y-%m-%d")).days
                 _when  = "earlier today" if _delta == 0 else ("yesterday" if _delta == 1 else f"{_delta} days ago")
@@ -2285,11 +2293,24 @@ class JarvisLive:
                 f" Also briefly and naturally mention that {_when}: {last['summary']}"
             )
 
-        p1 = (
-            f"Greet the user warmly, mention it is {time_str}"
-            f"{', and say you are fetching the news now' if want_news else ''}.{session_clause} "
-            f"Keep it to 2 short sentences max. Do not call any tools.{lang_clause}{name_clause}"
-        )
+        if greeting_tpl:
+            exact_greeting = (
+                greeting_tpl
+                .replace("____", time_str)
+                .replace("___", time_str)
+                .replace("{time}", time_str)
+            )
+            p1 = (
+                f'Say this exact greeting naturally and warmly, word for word, '
+                f'without adding news or extra sentences: "{exact_greeting}". '
+                f'Do not call any tools.'
+            )
+        else:
+            p1 = (
+                f"Greet the user warmly, mention it is {time_str}"
+                f"{', and say you are fetching the news now' if want_news else ''}.{session_clause} "
+                f"Keep it to 2 short sentences max. Do not call any tools.{lang_clause}{name_clause}"
+            )
 
         # Clear the turn-done event so we can wait for Phase 1 to finish
         if self._turn_done_event:
@@ -2811,7 +2832,7 @@ class JarvisLive:
                         self.ui.write_log("SYS: Reconnected — conversation restored.")
 
                     # Wake word: if enabled, come up ASLEEP (mic gated, silent)
-                    # until the user says "Hey Jarvis" or taps wake in the UI.
+                    # until the user says "Hello Power" or taps wake in the UI.
                     #
                     # Only on the FIRST connect of a run. A reconnect — a dropped
                     # network, the server rotating the connection — used to put an
@@ -2836,7 +2857,7 @@ class JarvisLive:
                     if self._wake_enabled and wake_ok and (first_connect or not self._awake):
                         self._awake = False
                         self.ui.set_state("SLEEPING")
-                        self.ui.write_log("SYS: POWER online — sleeping. Say 'Hey Jarvis' to wake me.")
+                        self.ui.write_log("SYS: POWER online — sleeping. Say 'Hello Power' to wake me.")
                     else:
                         self._awake = True
                         self.ui.set_state("LISTENING")
