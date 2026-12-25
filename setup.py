@@ -7,7 +7,7 @@ user never pulls Windows-only libraries (and vice-versa). Then it fetches the
 Playwright browsers needed for web automation (current-OS builds only).
 
 Two things it deliberately does NOT install:
-  * the optional local wake word ("Hey Jarvis") — one-click, opt-in, from
+  * the optional local wake word ("Hello Power") — one-click, opt-in, from
     ⚙ → WAKE WORD inside the app;
   * anything for the avatar — the holographic head renders in software on the
     PyQt6 and numpy already listed here. No GPU, no OpenGL, no extra packages.
@@ -67,8 +67,7 @@ def _check_assets() -> None:
 
 
 def main() -> None:
-    print(f"⚙  MARK LIV setup — detected OS: {OS or 'unknown'}, "
-          f"Python {sys.version_info[0]}.{sys.version_info[1]}")
+    print(f"⚙  POWER ({OS or 'unknown'}) setup — Python {sys.version_info[0]}.{sys.version_info[1]}")
     _check_python()
 
     # requirements.txt filters OS-specific extras by itself via pip markers.
@@ -122,7 +121,7 @@ def main() -> None:
     print("\n✅ Setup complete!")
     print("   1) Launch it:  python main.py")
     print("   2) Paste your free Gemini API key when the setup screen appears.")
-    print("   3) (Optional) Enable 'Hey Jarvis' from ⚙ → WAKE WORD.")
+    print("   3) (Optional) Enable 'Hello Power' from ⚙ → WAKE WORD.")
 
 
 if __name__ == "__main__":

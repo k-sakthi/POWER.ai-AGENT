@@ -450,7 +450,7 @@ class MainWindow(QMainWindow):
         self._last_comp_push = 0.0
         self._companion_sync_tmr = QTimer(self)
         self._companion_sync_tmr.timeout.connect(self._sync_companion)
-        self._companion_sync_tmr.start(80)
+        self._companion_sync_tmr.start(40)
 
         sc_mute = QShortcut(QKeySequence("F4"), self)
         sc_mute.activated.connect(self._toggle_mute)
@@ -915,16 +915,30 @@ class MainWindow(QMainWindow):
         """
         # ── Option 1: pywin32 (pure Python COM, zero subprocess) ──────────
         try:
+            import pythoncom  # type: ignore
             from win32com.client import Dispatch   # type: ignore
-            sh = Dispatch("WScript.Shell")
-            sc = sh.CreateShortCut(lnk)
-            sc.TargetPath       = target
-            sc.Arguments        = f'"{args}"'
-            sc.WorkingDirectory = work_dir
-            sc.Description      = "J.A.R.V.I.S AI Assistant"
-            sc.IconLocation     = icon_loc
-            sc.save()
-            return
+            co_init = False
+            try:
+                pythoncom.CoInitialize()
+                co_init = True
+            except Exception:
+                pass
+            try:
+                sh = Dispatch("WScript.Shell")
+                sc = sh.CreateShortCut(lnk)
+                sc.TargetPath       = target
+                sc.Arguments        = f'"{args}"'
+                sc.WorkingDirectory = work_dir
+                sc.Description      = "POWER AI Assistant"
+                sc.IconLocation     = icon_loc
+                sc.save()
+                return
+            finally:
+                if co_init:
+                    try:
+                        pythoncom.CoUninitialize()
+                    except Exception:
+                        pass
         except ImportError:
             pass
 
@@ -936,7 +950,7 @@ class MainWindow(QMainWindow):
             f'sc.TargetPath = "{target}"',
             f'sc.Arguments = Chr(34) & "{args}" & Chr(34)',
             f'sc.WorkingDirectory = "{work_dir}"',
-            'sc.Description = "J.A.R.V.I.S AI Assistant"',
+            'sc.Description = "POWER AI Assistant"',
             f'sc.IconLocation = "{icon_loc}"',
             'sc.Save',
         ])
@@ -1059,14 +1073,23 @@ class MainWindow(QMainWindow):
             if _os == "Windows":
                 pythonw  = python.parent / "pythonw.exe"
                 target   = str(pythonw if pythonw.exists() else python)
-                lnk      = str(desktop / "J.A.R.V.I.S.lnk")
                 icon_loc = str(ico_path) if ico_path.exists() else f"{target},0"
+                # Remove old J.A.R.V.I.S.lnk if present so only POWER appears.
+                old_lnk = desktop / "J.A.R.V.I.S.lnk"
+                if old_lnk.exists():
+                    try:
+                        old_lnk.unlink()
+                    except Exception:
+                        pass
+                lnk = str(desktop / "POWER.lnk")
                 self._create_lnk_windows(lnk, target, str(script),
                                          str(script.parent), icon_loc)
+                self._ensure_start_menu_shortcut(target, str(script),
+                                                 str(script.parent), icon_loc)
 
             # ── macOS — proper .app bundle (no Terminal window) ───────────────
             elif _os == "Darwin":
-                app     = desktop / "J.A.R.V.I.S.app"
+                app     = desktop / "POWER.app"
                 mac_dir = app / "Contents" / "MacOS"
                 res_dir = app / "Contents" / "Resources"
                 mac_dir.mkdir(parents=True, exist_ok=True)
@@ -1091,8 +1114,8 @@ class MainWindow(QMainWindow):
                     '<plist version="1.0"><dict>\n'
                     '  <key>CFBundleExecutable</key><string>POWER</string>\n'
                     '  <key>CFBundleIdentifier</key>'
-                    '<string>com.jarvis.assistant</string>\n'
-                    '  <key>CFBundleName</key><string>J.A.R.V.I.S</string>\n'
+                    '<string>com.power.assistant</string>\n'
+                    '  <key>CFBundleName</key><string>POWER</string>\n'
                     '  <key>CFBundlePackageType</key><string>APPL</string>\n'
                     '  <key>CFBundleVersion</key><string>1.0</string>\n'
                     '</dict></plist>\n'
@@ -1130,10 +1153,10 @@ class MainWindow(QMainWindow):
                         png_path = ico_path  # fallback to .ico
 
                 icon_line = f"Icon={png_path}\n" if png_path.exists() else ""
-                desk = desktop / "J.A.R.V.I.S.desktop"
+                desk = desktop / "POWER.desktop"
                 desk.write_text(
                     "[Desktop Entry]\n"
-                    "Name=J.A.R.V.I.S\n"
+                    "Name=POWER\n"
                     f"Exec={python} {script}\n"
                     f"Path={script.parent}\n"
                     "Type=Application\n"
@@ -1143,9 +1166,35 @@ class MainWindow(QMainWindow):
                 )
                 desk.chmod(desk.stat().st_mode | 0o755)
 
-            self._log.append_log("SYS: Desktop shortcut created.")
+            self._log.append_log("SYS: POWER desktop and Start Menu shortcuts created.")
         except Exception as e:
             self._log.append_log(f"ERR: Shortcut failed — {e}")
+
+    @classmethod
+    def _ensure_start_menu_shortcut(cls, target: str, args: str,
+                                    work_dir: str, icon_loc: str) -> bool:
+        """Create/update Start Menu Programs\\POWER.lnk so Windows search shows POWER."""
+        if platform.system() != "Windows":
+            return False
+        try:
+            appdata = os.environ.get("APPDATA", "")
+            if not appdata:
+                return False
+            programs = Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs"
+            programs.mkdir(parents=True, exist_ok=True)
+            for old_name in ("J.A.R.V.I.S.lnk", "JARVIS.lnk"):
+                old = programs / old_name
+                if old.exists():
+                    try:
+                        old.unlink()
+                    except Exception:
+                        pass
+            lnk = str(programs / "POWER.lnk")
+            cls._create_lnk_windows(lnk, target, args, work_dir, icon_loc)
+            return Path(lnk).is_file()
+        except Exception as e:
+            print(f"[Shortcut] Start Menu shortcut failed: {e}")
+            return False
 
     def _toggle_fullscreen(self):
         if self.isFullScreen():
@@ -2370,9 +2419,12 @@ class MainWindow(QMainWindow):
                 key = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
                     r"Software\Microsoft\Windows\CurrentVersion\Run", 0, winreg.KEY_READ)
                 try:
-                    winreg.QueryValueEx(key, "JARVIS_AI")
-                    return True
-                except FileNotFoundError:
+                    for reg_name in ("POWER_AI", "JARVIS_AI"):
+                        try:
+                            winreg.QueryValueEx(key, reg_name)
+                            return True
+                        except FileNotFoundError:
+                            continue
                     return False
                 finally:
                     winreg.CloseKey(key)
@@ -2393,11 +2445,19 @@ class MainWindow(QMainWindow):
                 reg = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
                     r"Software\Microsoft\Windows\CurrentVersion\Run", 0, winreg.KEY_ALL_ACCESS)
                 if currently_on:
-                    winreg.DeleteValue(reg, "JARVIS_AI")
+                    for reg_name in ("POWER_AI", "JARVIS_AI"):
+                        try:
+                            winreg.DeleteValue(reg, reg_name)
+                        except FileNotFoundError:
+                            pass
                 else:
+                    try:
+                        winreg.DeleteValue(reg, "JARVIS_AI")
+                    except FileNotFoundError:
+                        pass
                     pythonw = Path(sys.executable).parent / "pythonw.exe"
                     exe = str(pythonw if pythonw.exists() else sys.executable)
-                    winreg.SetValueEx(reg, "JARVIS_AI", 0, winreg.REG_SZ,
+                    winreg.SetValueEx(reg, "POWER_AI", 0, winreg.REG_SZ,
                                       f'"{exe}" "{script}"')
                 winreg.CloseKey(reg)
             elif _OS == "Darwin":
@@ -2932,8 +2992,8 @@ class MainWindow(QMainWindow):
         now = time.monotonic()
         if (
             state != self._last_comp_state
-            or abs(level - self._last_comp_level) >= 0.03
-            or (now - self._last_comp_push) >= 1.2
+            or abs(level - self._last_comp_level) >= 0.015
+            or (now - self._last_comp_push) >= 1.0
         ):
             self._last_comp_state = state
             self._last_comp_level = level

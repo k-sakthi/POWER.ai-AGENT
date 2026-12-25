@@ -1617,16 +1617,18 @@ class JarvisLive:
             elif name == "screen_process":
                 import time as _t_mod
                 _now = _t_mod.monotonic()
-                _cooldown = 4.0  # seconds — covers echo window after speaking ends
+                angle     = args.get("angle", "screen").lower()
+                user_text = args.get("text", "What do you see?")
+                # Screen needs rapid continuous checks (act -> look -> verify);
+                # camera keeps a longer echo guard while speaking replies.
+                _cooldown = 3.0 if angle == "camera" else 0.5
                 if self._vision_busy or (_now - self._vision_last_time) < _cooldown:
                     _wait = max(0, _cooldown - (_now - self._vision_last_time))
                     print(f"[Vision] ⏳ Cooldown active ({_wait:.1f}s remaining) — ignoring duplicate call")
-                    result = "Vision is still processing the previous request. I will not call this again."
+                    result = "Vision is still processing the previous capture. Wait a moment and look again."
                 else:
                     self._vision_busy      = True
                     self._vision_last_time = _now
-                    angle     = args.get("angle", "screen").lower()
-                    user_text = args.get("text", "What do you see?")
                     if angle == "camera":
                         img_b, mime_t = await loop.run_in_executor(None, _capture_camera)
                         self.ui.start_camera_stream()
@@ -3096,7 +3098,56 @@ def _start_desktop_companion() -> None:
             log.close()
 
 
+def _acquire_single_instance_lock():
+    """Prevent duplicate POWER main-window processes from running at once.
+
+    Uses Qt's QLockFile in the temp dir (same pattern as gui/desktop_companion.py).
+    If another instance already holds the lock, tries to bring its window to the
+    front and returns None so this duplicate process exits cleanly.
+    """
+    try:
+        import tempfile
+        from PyQt6.QtCore import QLockFile
+        lock_path = Path(tempfile.gettempdir()) / "power_main_instance.lock"
+        lock = QLockFile(str(lock_path))
+        lock.setStaleLockTime(30_000)
+        if lock.tryLock(0):
+            return lock
+        # Another instance is already running — try to focus its existing window.
+        try:
+            if _platform.system() == "Windows":
+                import win32gui, win32con
+                found = []
+                def _cb(hwnd, _):
+                    if win32gui.IsWindowVisible(hwnd):
+                        t = win32gui.GetWindowText(hwnd) or ""
+                        if "POWER" in t and "MARK LVII" in t:
+                            found.append(hwnd)
+                    return True
+                win32gui.EnumWindows(_cb, None)
+                if found:
+                    h = found[0]
+                    if win32gui.IsIconic(h):
+                        win32gui.ShowWindow(h, win32con.SW_RESTORE)
+                    win32gui.SetForegroundWindow(h)
+        except Exception:
+            pass
+        return None
+    except Exception:
+        return True  # never block launch if lock mechanism itself fails
+
+
 def main():
+    if _platform.system() == "Windows":
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("POWER.Assistant")
+        except Exception:
+            pass
+    _instance_lock = _acquire_single_instance_lock()
+    if _instance_lock is None:
+        print("[POWER] Already running — brought existing window to front.")
+        return
     ui = JarvisUI("face.png")
     _start_desktop_companion()
     holder: dict = {}
@@ -3120,6 +3171,11 @@ def main():
             jarvis.finish()
         except Exception as e:
             print(f"[POWER] finish: {e!r}")
+    try:
+        if hasattr(_instance_lock, "unlock"):
+            _instance_lock.unlock()
+    except Exception:
+        pass
     _exit_process(0)
 
 if __name__ == "__main__":

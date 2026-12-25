@@ -23,12 +23,20 @@ from PyQt6.QtCore import QPointF, QRectF, Qt
 from PyQt6.QtGui import (
     QBrush,
     QColor,
+    QImage,
     QLinearGradient,
     QPainter,
     QPainterPath,
     QPen,
     QRadialGradient,
 )
+
+try:
+    import numpy as _np
+    _HAS_NUMPY = True
+except Exception:
+    _np = None
+    _HAS_NUMPY = False
 
 
 def _approach(current: float, target: float, dt: float, tau: float) -> float:
@@ -188,8 +196,179 @@ class _CompanionMotion:
         self.ripples = next_ripples
 
 
+class _SiriShaderRenderer:
+    """Fast precomputed Apple macOS 'Hey Siri' volumetric spherical shader.
+
+    Renders real per-pixel translucent curved silk plasma ribbons wrapped
+    across a refracted 3D sapphire-obsidian glass sphere with filmic tone
+    mapping and chromatic Fresnel meniscus glow (~8-10 ms/frame at 84x84).
+    """
+
+    def __init__(self, res: int = 84) -> None:
+        self.res = int(res)
+        lin = _np.linspace(-1.32, 1.32, res, dtype=_np.float32)
+        yy, xx = _np.meshgrid(lin, lin, indexing="ij")
+        r2 = xx * xx + yy * yy
+        r = _np.sqrt(r2 + 1e-6)
+        ang = _np.arctan2(yy, xx)
+
+        self.r = r
+        self.ang = ang
+        self.inside = _np.clip((1.0 - r) * (res * 0.42), 0.0, 1.0).astype(_np.float32)
+        self.z = _np.sqrt(_np.clip(1.0 - r2, 0.0, 1.0)).astype(_np.float32)
+        refract = 1.0 - 0.14 * r2
+        self.sx = (xx * refract).astype(_np.float32)
+        self.sy = (yy * refract).astype(_np.float32)
+
+        self.base_bg = (
+            _np.exp(-r2 * 1.15)[..., None]
+            * _np.array([0.024, 0.030, 0.092], dtype=_np.float32)
+        )
+        spec_d2 = ((xx + 0.18) / 0.56) ** 2 + ((yy + 0.48) / 0.24) ** 2
+        self.top_spec = (_np.exp(-spec_d2 * 1.55) * 0.30).astype(_np.float32)
+        self.fresnel = (_np.clip((r - 0.62) / 0.38, 0.0, 1.0) ** 2.7).astype(_np.float32)
+        self.outside_glow = (
+            _np.exp(-_np.clip(r - 0.96, 0.0, 2.0) * 6.2) * (1.0 - self.inside)
+        ).astype(_np.float32)
+        self.outer_edge_fade = _np.clip((1.30 - r) / 0.16, 0.0, 1.0).astype(_np.float32)
+        self.core_mask = _np.exp(-r2 / 0.095).astype(_np.float32)
+        self.buf = _np.empty((res, res, 4), dtype=_np.uint8)
+
+    def render(
+        self,
+        t: float,
+        level: float,
+        c_cyan,
+        c_pink,
+        c_blue,
+        c_aqua,
+        energy: float,
+        flare: float = 0.0,
+        gaze_x: float = 0.0,
+        gaze_y: float = 0.0,
+    ) -> QImage:
+        sx = self.sx - float(gaze_x) * 0.07
+        sy = self.sy - float(gaze_y) * 0.07
+        z, ang = self.z, self.ang
+        res = self.res
+        rgb = self.base_bg.copy()
+
+        # Silky curved wave amplitude & luminance scale with voice + state energy.
+        wave_amp = 0.15 + 0.14 * energy + 0.27 * level + 0.14 * flare
+        bright = 0.72 + 0.44 * energy + 0.72 * level + 0.42 * flare
+
+        ribbons = (
+            ( 0.18,  0.24, 0.00,  0.04, 0.34, 0.085, c_cyan, 1.15),
+            (-0.88, -0.20, 2.09, -0.05, 0.36, 0.090, c_pink, 1.18),
+            ( 1.12,  0.17, 4.18,  0.03, 0.38, 0.095, c_blue, 1.08),
+            (-1.95,  0.29, 1.10, -0.02, 0.30, 0.075, c_aqua, 0.88),
+        )
+        for base_rot, rot_spd, ph, y_sh, th_out, th_core, col, wgt in ribbons:
+            a = base_rot + t * rot_spd + math.sin(t * 0.42 + ph) * 0.32
+            ca, sa = math.cos(a), math.sin(a)
+            u = sx * ca - sy * sa
+            v = sx * sa + sy * ca
+
+            taper = _np.clip(1.0 - u * u * 0.92, 0.0, 1.0)
+            arc = (
+                _np.sin(u * 2.35 + t * 0.95 + ph) * wave_amp
+                + _np.cos(u * 1.45 - t * 0.72 + ph * 0.7) * (wave_amp * 0.42)
+                + y_sh
+            ) * (taper ** 0.55)
+
+            d2 = (v - arc) ** 2
+            curtain = _np.exp(-d2 / (th_out * th_out)) * (0.40 + 0.60 * taper) * (0.55 + 0.45 * z)
+            crest = _np.exp(-d2 / (th_core * th_core)) * taper
+            val = (curtain * 0.44 + crest * 0.76) * wgt * bright
+            rgb += val[..., None] * col[None, None, :]
+
+        # Chromatic glass meniscus rim inside the sphere edge.
+        rm1 = 0.5 + 0.5 * _np.sin(ang * 2.0 + t * 0.65)
+        rm2 = 0.5 + 0.5 * _np.cos(ang * 2.0 - t * 0.55 + 1.5)
+        rim_col = (
+            c_cyan[None, None, :] * rm1[..., None] * 0.62
+            + c_pink[None, None, :] * rm2[..., None] * 0.62
+            + c_blue[None, None, :] * (1.0 - rm1)[..., None] * 0.55
+        )
+        rgb += rim_col * (self.fresnel * (0.56 + 0.44 * energy + 0.42 * level + 0.26 * flare))[..., None]
+
+        # Subtle luminous center intersection glow (silky pearl, never clipped flat white).
+        rgb += (self.core_mask * (0.14 + 0.22 * level + 0.26 * flare))[..., None] * _np.array(
+            [0.82, 0.94, 1.0], dtype=_np.float32
+        )
+
+        # Glass dome upper reflection.
+        rgb += (self.top_spec * (0.55 + 0.45 * (1.0 - 0.3 * self.r)))[..., None]
+
+        # Filmic tone map + saturation boost for authentic Apple Siri translucency.
+        rgb_tm = 1.0 - _np.exp(-rgb * 1.15)
+        lum = (rgb_tm[..., 0] * 0.299 + rgb_tm[..., 1] * 0.587 + rgb_tm[..., 2] * 0.114)[..., None]
+        rgb_sat = _np.clip(lum + (rgb_tm - lum) * 1.28, 0.0, 1.0)
+
+        halo_a = (
+            self.outside_glow
+            * self.outer_edge_fade
+            * (0.34 + 0.22 * energy + 0.32 * level + 0.22 * flare)
+        )
+        alpha = _np.clip(self.inside + halo_a * (1.0 - self.inside), 0.0, 1.0)
+        out_rgb = (
+            rgb_sat * self.inside[..., None]
+            + _np.clip(rim_col, 0.0, 1.0) * (halo_a * (1.0 - self.inside))[..., None]
+        )
+
+        # Premultiply RGB by alpha (Format_ARGB32_Premultiplied, BGRA little-endian).
+        out_pm = out_rgb * alpha[..., None]
+        buf = self.buf
+        buf[..., 0] = (out_pm[..., 2] * 255.0).astype(_np.uint8)
+        buf[..., 1] = (out_pm[..., 1] * 255.0).astype(_np.uint8)
+        buf[..., 2] = (out_pm[..., 0] * 255.0).astype(_np.uint8)
+        buf[..., 3] = (alpha * 255.0).astype(_np.uint8)
+        return QImage(buf.data, res, res, res * 4, QImage.Format.Format_ARGB32_Premultiplied).copy()
+
+
+def _siri_shader_palette(state: str) -> tuple[tuple[float, float, float], ...]:
+    """Return (cyan, magenta, cobalt, aqua) RGB floats in [0, 1] for each state."""
+    s = (state or "IDLE").upper()
+    if s == "LISTENING":
+        return (
+            (0.06, 0.96, 1.00),
+            (0.76, 0.24, 1.00),
+            (0.18, 0.54, 1.00),
+            (0.10, 1.00, 0.68),
+        )
+    if s in ("THINKING", "PROCESSING"):
+        return (
+            (1.00, 0.72, 0.24),
+            (1.00, 0.26, 0.60),
+            (0.48, 0.34, 1.00),
+            (0.18, 0.88, 1.00),
+        )
+    if s == "MUTED":
+        return (
+            (0.85, 0.24, 0.38),
+            (0.48, 0.14, 0.30),
+            (0.30, 0.14, 0.40),
+            (0.62, 0.22, 0.44),
+        )
+    if s == "SLEEPING":
+        return (
+            (0.18, 0.46, 0.78),
+            (0.36, 0.22, 0.58),
+            (0.12, 0.26, 0.56),
+            (0.16, 0.54, 0.66),
+        )
+    # Iconic Apple macOS "Hey Siri" spectral palette (IDLE / SPEAKING).
+    return (
+        (0.00, 0.94, 1.00),
+        (1.00, 0.14, 0.56),
+        (0.20, 0.42, 1.00),
+        (0.12, 1.00, 0.72),
+    )
+
+
 class ObsidianOrb(_CompanionMotion):
-    """Concept A: macOS 'Hey Siri'-style smoked-glass orb with fluid iridescent aurora."""
+    """Concept A: Apple macOS 'Hey Siri' volumetric fluid-shader orb with
+    automatic dynamic audio-reactive sizing while speaking."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -199,12 +378,26 @@ class ObsidianOrb(_CompanionMotion):
         self._state_muted = 0.0
         self._swirl_angle = 0.0
         self._flare = 0.0
-        self._c4 = QColor("#ff4fd8")
+        self._speak_scale = 0.0
+        self._c4 = QColor("#ff2e97")
+        self._c5 = QColor("#00ffb8")
+
+        self._shader = _SiriShaderRenderer(84) if _HAS_NUMPY else None
+        if _HAS_NUMPY:
+            p = _siri_shader_palette("IDLE")
+            self._sp = [_np.array(col, dtype=_np.float32) for col in p]
+        else:
+            self._sp = None
 
     def trigger_pulse(self) -> None:
         """Emit staggered Siri ripples, internal light flare, and spring bounce."""
         super().trigger_pulse()
         self._flare = 1.0
+
+    def current_scale(self) -> float:
+        """Return the orb's live visual scale factor."""
+        breath = math.sin(self.clock * 1.9) * 0.024
+        return 1.0 + breath + self.hover * 0.08 + self._speak_scale + self._flare * 0.07
 
     def step(
         self,
@@ -226,13 +419,13 @@ class ObsidianOrb(_CompanionMotion):
             self._state_speaking,
             1.0 if (self.speaking and not self.muted) else 0.0,
             dt,
-            0.14,
+            0.12,
         )
         self._state_listening = _approach(
             self._state_listening,
             1.0 if (self.state == "LISTENING" and not self.muted) else 0.0,
             dt,
-            0.16,
+            0.15,
         )
         self._state_muted = _approach(
             self._state_muted,
@@ -241,263 +434,117 @@ class ObsidianOrb(_CompanionMotion):
             0.20,
         )
 
-        # Fourth Siri highlight accent (magenta / mint / gold / muted rose)
+        # Smooth shader color cross-fade across assistant states.
+        ca = 1.0 - math.exp(-dt / 0.28)
+        if _HAS_NUMPY and self._sp is not None:
+            tgt = _siri_shader_palette(self.state)
+            for i in range(4):
+                t_arr = _np.array(tgt[i], dtype=_np.float32)
+                self._sp[i] = self._sp[i] + (t_arr - self._sp[i]) * ca
+
         s = self.state
         if s == "LISTENING":
-            target_c4 = QColor("#7cffd4")
+            t4, t5 = QColor("#ff4fd8"), QColor("#00ffb8")
         elif s in ("THINKING", "PROCESSING"):
-            target_c4 = QColor("#ffe07d")
+            t4, t5 = QColor("#ff5db1"), QColor("#ffd166")
         elif s == "MUTED":
-            target_c4 = QColor("#ff8fa3")
+            t4, t5 = QColor("#a32e58"), QColor("#5d2a6e")
         elif s == "SLEEPING":
-            target_c4 = QColor("#4d6b99")
+            t4, t5 = QColor("#4d3f85"), QColor("#2a5a7a")
         else:
-            target_c4 = QColor("#ff4fd8")
-        self._c4 = _lerp_color(self._c4, target_c4, 1.0 - math.exp(-dt / 0.28))
+            t4, t5 = QColor("#ff2e97"), QColor("#00ffb8")
+        self._c4 = _lerp_color(self._c4, t4, ca)
+        self._c5 = _lerp_color(self._c5, t5, ca)
 
-        # Continuous fluid swirl accelerates smoothly with energy, hover, audio, or click.
+        # Dynamic audio-reactive sizing: visibly expands & contracts while speaking.
+        if self.speaking and not self.muted:
+            target_swell = 0.05 + self.level * 0.36
+        elif self.state == "LISTENING" and not self.muted:
+            target_swell = self.level * 0.16
+        else:
+            target_swell = 0.0
+        tau_s = 0.055 if target_swell > self._speak_scale else 0.135
+        self._speak_scale = _approach(self._speak_scale, target_swell, dt, tau_s)
+
+        # Continuous fluid Siri ribbon flow.
         swirl_speed = (
-            0.95
-            + self.energy * 1.6
-            + self._state_thinking * 1.9
-            + self._state_speaking * 1.15
-            + self.level * 2.6
-            + self.hover * 0.9
-            + self._flare * 2.8
+            1.15
+            + self.energy * 1.45
+            + self._state_thinking * 1.80
+            + self._state_speaking * 1.10
+            + self.level * 2.80
+            + self.hover * 0.85
+            + self._flare * 2.60
         )
         self._swirl_angle += dt * swirl_speed
-        self._flare = _approach(self._flare, 0.0, dt, 0.36)
+        self._flare = _approach(self._flare, 0.0, dt, 0.34)
 
     def paint(self, painter: QPainter, cx: float, cy: float, radius: float) -> None:
-        # Organic breathing + squash/stretch click bounce + hover lift.
         breath = math.sin(self.clock * 1.9) * 0.024
-        squash = self.bounce * 0.06
-        scale = 1.0 + breath + self.hover * 0.09 + self.level * 0.075 + self._flare * 0.06
-        rx_scale = scale + squash * 0.65
-        ry_scale = scale - squash * 0.45
-        float_y = math.sin(self.clock * 2.1) * (radius * 0.055) - self.hover * min(2.0, radius * 0.08)
-
+        squash = self.bounce * 0.05
+        scale = 1.0 + breath + self.hover * 0.08 + self._speak_scale + self._flare * 0.07
+        rx = radius * (scale + squash * 0.50)
+        ry = radius * (scale - squash * 0.38)
         r = radius * scale
-        rx = radius * rx_scale
-        ry = radius * ry_scale
-        cy_draw = cy + float_y
-        small_k = 1.0 if radius >= 18.0 else 1.25  # keep crisp lines on Extra Small
+        cy_draw = cy + math.sin(self.clock * 2.0) * (radius * 0.045) - self.hover * min(1.8, radius * 0.07)
 
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
 
-        # 1. Staggered expanding macOS Siri click ripples (kept strictly inside window bounds).
+        # 1. Staggered expanding Siri click ripples.
         for prog in self.ripples:
-            for delay, alpha_k, stroke_k in ((0.0, 1.0, 1.0), (0.18, 0.55, 0.65)):
+            for delay, alpha_k, stroke_k in ((0.0, 1.0, 1.0), (0.20, 0.50, 0.60)):
                 sub = (prog - delay) / (1.0 - delay)
                 if sub <= 0.0 or sub >= 1.0:
                     continue
                 ease = 1.0 - (1.0 - sub) ** 3
-                rr = r * (0.94 + ease * 0.48)
-                alpha = int(175 * alpha_k * (1.0 - sub) ** 1.55)
+                rr = r * (0.96 + ease * 0.36)
+                alpha = int(168 * alpha_k * (1.0 - sub) ** 1.55)
                 rc = _lerp_color(self.c1, self._c4, sub)
                 rc.setAlpha(alpha)
                 painter.setBrush(Qt.BrushStyle.NoBrush)
-                painter.setPen(QPen(rc, max(0.9, 1.9 * stroke_k * (1.0 - sub))))
+                painter.setPen(QPen(rc, max(0.85, 1.8 * stroke_k * (1.0 - sub))))
                 painter.drawEllipse(QPointF(cx, cy_draw), rr, rr)
 
-        # 2. Dual-tone ambient iridescent outer aura (pulses smoothly with voice).
-        halo_r = r * (1.42 + self.level * 0.16 + self.hover * 0.09 + self._flare * 0.12)
-        halo_a = int(42 + 40 * self.energy + 48 * self.level + 24 * self.hover + 35 * self._flare)
-        halo_off_x = math.cos(self._swirl_angle * 0.65) * r * 0.14
-        halo_off_y = math.sin(self._swirl_angle * 0.65) * r * 0.14
-        for col, ox, oy, ak in (
-            (self.c1, halo_off_x, halo_off_y, 0.72),
-            (self.c3, -halo_off_x, -halo_off_y, 0.58),
-        ):
-            hg = QRadialGradient(cx + ox, cy_draw + oy, halo_r)
-            hg.setColorAt(0.0, QColor(col.red(), col.green(), col.blue(), int(halo_a * ak)))
-            hg.setColorAt(0.55, QColor(col.red(), col.green(), col.blue(), int(halo_a * ak * 0.34)))
-            hg.setColorAt(1.0, QColor(col.red(), col.green(), col.blue(), 0))
+        # 2. Volumetric per-pixel macOS 'Hey Siri' spherical plasma shader.
+        if self._shader is not None and self._sp is not None:
+            energy_draw = 0.30 if self._state_muted > 0.6 else (0.58 + 0.56 * self.energy)
+            img = self._shader.render(
+                self._swirl_angle,
+                self.level,
+                self._sp[0],
+                self._sp[1],
+                self._sp[2],
+                self._sp[3],
+                energy_draw,
+                self._flare,
+                self.gaze_x,
+                self.gaze_y,
+            )
+            # Buffer spans [-1.32, 1.32] around radius 1.0 => draw width = r * 2.64.
+            dw = rx * 2.64
+            dh = ry * 2.64
+            painter.drawImage(QRectF(cx - dw * 0.5, cy_draw - dh * 0.5, dw, dh), img)
+        else:
+            # Minimal vector fallback if numpy were unavailable.
+            grad = QRadialGradient(cx, cy_draw, r)
+            grad.setColorAt(0.0, self.c1)
+            grad.setColorAt(0.6, self._c4)
+            grad.setColorAt(1.0, self.c2)
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QBrush(hg))
-            painter.drawEllipse(QPointF(cx, cy_draw), halo_r, halo_r)
+            painter.setBrush(QBrush(grad))
+            painter.drawEllipse(QPointF(cx, cy_draw), rx, ry)
 
-        # 3. Deep smoked obsidian glass sphere shell.
-        sphere_path = QPainterPath()
-        sphere_path.addEllipse(QPointF(cx, cy_draw), rx, ry)
-
-        px_shift = self.gaze_x * r * 0.14
-        py_shift = self.gaze_y * r * 0.14
-        body = QRadialGradient(cx - r * 0.28 + px_shift, cy_draw - r * 0.34 + py_shift, r * 1.48)
-        body.setColorAt(0.0, QColor(36, 44, 62, 246))
-        body.setColorAt(0.32, QColor(14, 18, 30, 250))
-        body.setColorAt(0.76, QColor(5, 8, 14, 252))
-        body.setColorAt(1.0, QColor(16, 20, 36, 252))
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QBrush(body))
-        painter.drawPath(sphere_path)
-
-        # 4. Internal macOS Siri liquid aurora clipped cleanly inside the sphere.
-        painter.save()
-        painter.setClipPath(sphere_path)
-        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Plus)
-
-        mute_dim = 1.0 - 0.55 * self._state_muted
-        activity = _clamp(
-            0.38
-            + 0.32 * self.energy
-            + 0.42 * self._state_listening
-            + 0.55 * self._state_speaking
-            + 0.48 * self._state_thinking
-            + 0.72 * self.level
-            + 0.22 * self.hover
-            + 0.45 * self._flare,
-            0.22,
-            1.35,
-        )
-
-        # 4a. Four orbiting liquid aurora lobes (gives the iconic Siri colorful plasma depth).
-        lobes = (
-            (self.c1, 0.00, 1.00, 0.34, 0.72, 0.78),
-            (self.c2, 1.57, -0.82, 0.38, 0.70, 0.72),
-            (self.c3, 3.14, 1.18, 0.36, 0.68, 0.76),
-            (self._c4, 4.71, -1.05, 0.32, 0.66, 0.68),
-        )
-        for col, base_a, rate, orbit_k, rad_k, alpha_k in lobes:
-            ang = self._swirl_angle * rate + base_a
-            ox = math.cos(ang) * r * (orbit_k + 0.08 * math.sin(self.clock * 1.4 + base_a)) + px_shift * 0.6
-            oy = math.sin(ang * 1.15 + base_a * 0.5) * r * (orbit_k * 0.88) + py_shift * 0.6
-            lr = r * (rad_k + 0.14 * self.level + 0.08 * math.sin(self.clock * 2.2 + base_a))
-            la = int(_clamp((42 + 64 * activity) * alpha_k * mute_dim, 16, 148))
-            lg = QRadialGradient(cx + ox, cy_draw + oy, lr)
-            lg.setColorAt(0.0, QColor(col.red(), col.green(), col.blue(), la))
-            lg.setColorAt(0.48, QColor(col.red(), col.green(), col.blue(), int(la * 0.42)))
-            lg.setColorAt(1.0, QColor(col.red(), col.green(), col.blue(), 0))
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QBrush(lg))
-            painter.drawEllipse(QPointF(cx + ox, cy_draw + oy), lr, lr)
-
-        # 4b. Counter-rotating 3D-tilted Siri glass petal / orbital rings.
-        tilt_deg = self.gaze_x * 11.0 + self.tilt * 13.0
-        petal_specs = (
-            (self.c1, 0.0, 0.34, 0.86, 0.25),
-            (self.c3, 62.0, -0.46, 0.82, 0.29),
-            (self._c4, -56.0, 0.58, 0.78, 0.23),
-        )
-        for col, base_deg, rot_speed, rx_k, ry_k in petal_specs:
-            painter.save()
-            deg = base_deg + tilt_deg + math.degrees(self._swirl_angle * rot_speed)
-            wobble = math.sin(self.clock * 2.3 + base_deg * 0.05) * (0.06 + 0.08 * activity)
-            painter.translate(cx + px_shift * 0.28, cy_draw + py_shift * 0.28)
-            painter.rotate(deg)
-            prx = r * rx_k
-            pry = r * (ry_k + wobble + 0.14 * self.level)
-            pa = int(_clamp((34 + 48 * activity) * mute_dim, 16, 125))
-            # Soft glowing liquid petal halo.
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.setPen(QPen(QColor(col.red(), col.green(), col.blue(), int(pa * 0.45)), max(1.4, r * 0.12 * small_k)))
-            painter.drawEllipse(QPointF(0, 0), prx, pry)
-            # Crisp colored rim (preserves saturated Siri hues without blowing out to white).
-            edge_col = _lerp_color(col, QColor(240, 250, 255), 0.30)
-            edge_col.setAlpha(min(185, pa + 24))
-            painter.setPen(QPen(edge_col, max(0.7, r * 0.030 * small_k)))
-            painter.drawEllipse(QPointF(0, 0), prx, pry)
-            painter.restore()
-
-        # 4c. Layered Siri harmonic silk wave ribbons sweeping through the core.
-        wave_specs = (
-            (self.c1, 0.0, 2.0, 1.05, 0.0),
-            (self._c4, 1.9, 2.6, 0.90, 13.0),
-            (self.c3, 3.8, 1.75, 0.78, -15.0),
-        )
-        wave_steps = 20 if radius < 18.0 else 30
-        base_wave_amp = r * (
-            0.095
-            + 0.19 * activity * (0.45 + 0.55 * max(self.level, self._state_thinking * 0.65, self._flare * 0.8))
-        )
-        for col, offset, freq, amp_k, extra_rot in wave_specs:
-            painter.save()
-            rot = tilt_deg + extra_rot * (0.45 + 0.65 * self._state_thinking + 0.25 * self._state_speaking)
-            rot += math.sin(self._swirl_angle * 0.55 + offset) * (8.0 + 18.0 * self._state_thinking)
-            painter.translate(cx, cy_draw + py_shift * 0.22)
-            painter.rotate(rot)
-
-            pts: list[QPointF] = []
-            span = r * 0.94
-            for i in range(wave_steps + 1):
-                u = i / wave_steps
-                x = -span + 2.0 * span * u
-                env = math.sin(u * math.pi) ** 1.25
-                y = (
-                    math.sin(u * math.pi * freq + self._swirl_angle * 1.95 + offset) * base_wave_amp * amp_k * env
-                    + math.cos(u * math.pi * (freq + 1.35) - self._swirl_angle * 1.45 + offset) * base_wave_amp * 0.42 * env
-                )
-                pts.append(QPointF(x, y))
-
-            path = QPainterPath(pts[0])
-            for i in range(1, len(pts) - 1):
-                mid = QPointF((pts[i].x() + pts[i + 1].x()) * 0.5, (pts[i].y() + pts[i + 1].y()) * 0.5)
-                path.quadTo(pts[i], mid)
-            path.lineTo(pts[-1])
-
-            wa = int(_clamp((30 + 56 * activity) * mute_dim, 16, 138))
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.setPen(QPen(QColor(col.red(), col.green(), col.blue(), int(wa * 0.40)), max(1.4, r * 0.14 * small_k), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-            painter.drawPath(path)
-            core_col = _lerp_color(col, QColor(245, 252, 255), 0.34)
-            core_col.setAlpha(min(195, wa + 26))
-            painter.setPen(QPen(core_col, max(0.7, r * 0.034 * small_k), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-            painter.drawPath(path)
-            painter.restore()
-
-        # 4d. Luminous inner Siri core heart (warm-white pearl tint, not overexposed).
-        core_r = r * (0.24 + 0.09 * self.level + 0.05 * math.sin(self.clock * 3.1) + 0.16 * self._flare)
-        core_a = int(_clamp((42 + 52 * activity + 48 * self._flare) * mute_dim, 18, 148))
-        cg = QRadialGradient(cx + px_shift * 0.15, cy_draw + py_shift * 0.15, core_r)
-        cg.setColorAt(0.0, QColor(255, 255, 255, core_a))
-        cg.setColorAt(0.42, QColor(self.c1.red(), self.c1.green(), self.c1.blue(), int(core_a * 0.55)))
-        cg.setColorAt(1.0, QColor(self.c3.red(), self.c3.green(), self.c3.blue(), 0))
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QBrush(cg))
-        painter.drawEllipse(QPointF(cx + px_shift * 0.15, cy_draw + py_shift * 0.15), core_r, core_r)
-
-        # Orbiting bright shimmer dot while thinking.
-        if self._state_thinking > 0.05:
-            ang = self._swirl_angle * 1.45
-            sx = cx + math.cos(ang) * r * 0.62
-            sy = cy_draw + math.sin(ang) * r * 0.34
-            sa = int(225 * self._state_thinking)
-            dg = QRadialGradient(sx, sy, r * 0.24)
-            dg.setColorAt(0.0, QColor(255, 250, 232, sa))
-            dg.setColorAt(0.42, QColor(self.c1.red(), self.c1.green(), self.c1.blue(), int(sa * 0.55)))
-            dg.setColorAt(1.0, QColor(0, 0, 0, 0))
-            painter.setBrush(QBrush(dg))
-            painter.drawEllipse(QPointF(sx, sy), r * 0.24, r * 0.24)
-
-        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
-
-        # 5. Crystal glass dome reflections (makes the aurora live inside real glass).
-        top_glint = QRadialGradient(cx - r * 0.30, cy_draw - r * 0.52, r * 0.62)
-        top_glint.setColorAt(0.0, QColor(255, 255, 255, 92))
-        top_glint.setColorAt(0.45, QColor(215, 240, 255, 26))
-        top_glint.setColorAt(1.0, QColor(255, 255, 255, 0))
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QBrush(top_glint))
-        painter.drawEllipse(QRectF(cx - r * 0.66, cy_draw - r * 0.90, r * 1.24, r * 0.72))
-
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setPen(QPen(QColor(225, 246, 255, 50), max(0.8, r * 0.036 * small_k), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-        painter.drawArc(QRectF(cx - rx * 0.86, cy_draw - ry * 0.86, rx * 1.72, ry * 1.72), 35 * 16, 110 * 16)
-        painter.setPen(QPen(QColor(self._c4.red(), self._c4.green(), self._c4.blue(), 62), max(0.75, r * 0.028 * small_k), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-        painter.drawArc(QRectF(cx - rx * 0.86, cy_draw - ry * 0.86, rx * 1.72, ry * 1.72), 215 * 16, 110 * 16)
-
-        painter.restore()  # end sphere clip
-
-        # 6. Iridescent liquid-glass outer rim.
-        rim_grad = QLinearGradient(cx - rx * 0.8, cy_draw - ry * 0.9, cx + rx * 0.8, cy_draw + ry * 0.9)
+        # 3. Crisp vector Retina outer glass rim & upper specular highlight.
+        rim_grad = QLinearGradient(cx - rx * 0.82, cy_draw - ry * 0.88, cx + rx * 0.82, cy_draw + ry * 0.88)
         rim_grad.setColorAt(0.0, QColor(235, 248, 255, 165 + int(45 * self.hover)))
-        rim_grad.setColorAt(0.35, QColor(self.c1.red(), self.c1.green(), self.c1.blue(), 110 + int(55 * self.energy)))
-        rim_grad.setColorAt(0.70, QColor(self.c3.red(), self.c3.green(), self.c3.blue(), 105 + int(50 * self.energy)))
-        rim_grad.setColorAt(1.0, QColor(self._c4.red(), self._c4.green(), self._c4.blue(), 125 + int(45 * self.hover)))
+        rim_grad.setColorAt(0.32, QColor(self.c1.red(), self.c1.green(), self.c1.blue(), 120 + int(45 * self.level)))
+        rim_grad.setColorAt(0.68, QColor(self._c4.red(), self._c4.green(), self._c4.blue(), 120 + int(45 * self.level)))
+        rim_grad.setColorAt(1.0, QColor(self._c5.red(), self._c5.green(), self._c5.blue(), 130 + int(35 * self.hover)))
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setPen(QPen(QBrush(rim_grad), max(0.95, r * 0.048 * small_k)))
-        painter.drawEllipse(QPointF(cx, cy_draw), rx - 0.5, ry - 0.5)
+        painter.setPen(QPen(QBrush(rim_grad), max(0.85, r * 0.038)))
+        painter.drawEllipse(QPointF(cx, cy_draw), rx - 0.35, ry - 0.35)
 
         painter.restore()
 

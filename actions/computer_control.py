@@ -18,6 +18,7 @@ from pathlib import Path
 
 from core import appidentity, outcome
 from core.lazyimport import LazyModule, installed
+from actions import _draw_engine as _draw
 
 # Thread-safe cache of the most recent screenview.View so the assistant can
 # call list_elements and then click by element_id with exact coordinates.
@@ -204,7 +205,7 @@ def _smart_type(text: str, clear_first: bool = True) -> str:
 
 
 def _click(x=None, y=None, button: str = "left", clicks: int = 1,
-           duration: float = 0.22) -> str:
+           duration: float = 0.22, restore_cursor: bool = False) -> str:
     _require_pyautogui()
     btn = (button or "left").lower().strip()
     if btn not in ("left", "right", "middle"):
@@ -213,11 +214,14 @@ def _click(x=None, y=None, button: str = "left", clicks: int = 1,
     label = {1: "Clicked", 2: "Double-clicked", 3: "Triple-clicked"}.get(clicks, "Clicked")
     if x is not None and y is not None:
         ix, iy = _clamp_to_screen(int(x), int(y))
-        pyautogui.moveTo(ix, iy, duration=max(0.0, float(duration)))
-        time.sleep(0.04)
-        pyautogui.click(ix, iy, button=btn, clicks=clicks,
-                        interval=0.06 if clicks > 1 else 0.0)
+        _draw.borrow_click(
+            pyautogui, ix, iy,
+            button=btn, clicks=clicks,
+            move_duration=max(0.0, float(duration)),
+            restore_cursor=restore_cursor,
+        )
         return f"{label} ({ix}, {iy}) [{btn}]"
+    _draw.wait_for_mouse_release(timeout_s=2.0)
     pyautogui.click(button=btn, clicks=clicks,
                     interval=0.06 if clicks > 1 else 0.0)
     cx, cy = pyautogui.position()
@@ -288,10 +292,10 @@ def _scroll(direction: str = "down", amount: int = 3) -> str:
     return f"Scrolled {direction} ×{amount}"
 
 
-def _move(x: int, y: int, duration: float = 0.25) -> str:
+def _move(x: int, y: int, duration: float = 0.25, curve: bool = False) -> str:
     _require_pyautogui()
     ix, iy = _clamp_to_screen(int(x), int(y))
-    pyautogui.moveTo(ix, iy, duration=max(0.0, float(duration)))
+    _draw.smooth_move(pyautogui, ix, iy, duration=max(0.0, float(duration)), curve=curve)
     return f"Mouse → ({ix}, {iy})"
 
 
@@ -299,9 +303,31 @@ def _drag(x1: int, y1: int, x2: int, y2: int, duration: float = 0.45) -> str:
     _require_pyautogui()
     sx, sy = _clamp_to_screen(int(x1), int(y1))
     ex, ey = _clamp_to_screen(int(x2), int(y2))
-    pyautogui.moveTo(sx, sy, duration=0.2)
+    _draw.smooth_move(pyautogui, sx, sy, duration=0.18, curve=False)
     pyautogui.dragTo(ex, ey, duration=max(0.1, float(duration)), button="left")
     return f"Dragged ({sx},{sy}) → ({ex},{ey})"
+
+
+def _parse_points(raw) -> list[tuple[int, int]]:
+    """Parse JSON list or 'x1,y1;x2,y2;...' coordinate strings into clamped points."""
+    if isinstance(raw, str):
+        raw_s = raw.strip()
+        if raw_s.startswith("["):
+            try:
+                raw = json.loads(raw_s)
+            except Exception:
+                raw = raw_s
+        else:
+            pairs = re.findall(r"(-?\d+(?:\.\d+)?)\s*[, ]\s*(-?\d+(?:\.\d+)?)", raw_s)
+            return [_clamp_to_screen(int(round(float(a))), int(round(float(b)))) for a, b in pairs]
+    pts: list[tuple[int, int]] = []
+    if isinstance(raw, (list, tuple)):
+        for p in raw:
+            if isinstance(p, (list, tuple)) and len(p) >= 2:
+                pts.append(_clamp_to_screen(int(round(float(p[0]))), int(round(float(p[1])))))
+            elif isinstance(p, dict) and "x" in p and "y" in p:
+                pts.append(_clamp_to_screen(int(round(float(p["x"]))), int(round(float(p["y"])))))
+    return pts
 
 
 def _clipboard_get() -> str:
@@ -523,13 +549,7 @@ def _close_app(app_name: str, confirmed_index: int | None = None) -> str:
 
 def _norm_to_logical(nx: float, ny: float, monitor: dict) -> tuple[int, int]:
     """Convert normalized 0..1000 image coordinates to logical desktop coords."""
-    left = float(monitor.get("left", 0))
-    top = float(monitor.get("top", 0))
-    w = max(1.0, float(monitor.get("width", 1920)))
-    h = max(1.0, float(monitor.get("height", 1080)))
-    nx = max(0.0, min(1000.0, float(nx)))
-    ny = max(0.0, min(1000.0, float(ny)))
-    return int(round(left + (nx / 1000.0) * w)), int(round(top + (ny / 1000.0) * h))
+    return _draw.grid_point(monitor, nx, ny)
 
 
 def _annotate_grid(image):
@@ -616,24 +636,96 @@ def _find_by_element_id(element_id: int):
     return view.by_id(int(element_id))
 
 
+def _parse_ordinal_link_index(desc: str) -> int | None:
+    """Return 0-based index for 'first link', '2nd search result', etc."""
+    low = (desc or "").lower().strip()
+    if not any(k in low for k in ("link", "result")):
+        return None
+    ordinals = (
+        (("first", "1st", "top", "one"), 0),
+        (("second", "2nd", "two"), 1),
+        (("third", "3rd", "three"), 2),
+        (("fourth", "4th", "four"), 3),
+        (("fifth", "5th", "five"), 4),
+    )
+    for words, idx in ordinals:
+        if any(re.search(rf"\b{w}\b", low) for w in words):
+            return idx
+    return None
+
+
+def _is_browser_chrome_element(el, win_top: int = 0) -> bool:
+    """True for toolbar/address-bar/search-lens controls that must not be clicked as page links."""
+    nm = (el.name or "").lower()
+    if any(bad in nm for bad in (
+        "google lens", "search by image", "lens", "visual search",
+        "address and search bar", "search box", "search with",
+        "voice search", "bookmark", "reload", "back", "forward",
+        "extensions", "customize and control", "new tab", "close tab",
+    )):
+        return True
+    # Browser chrome (tabs + address bar + bookmarks bar) occupies the top strip.
+    if el.top < win_top + 125 and el.height < 64:
+        return True
+    return False
+
+
 def _find_by_accessibility(description: str, role: str = ""):
     """Try to find an exact UI control in the foreground window's accessibility tree."""
     desc = (description or "").strip()
     if not desc:
         return None
+    inferred_role = (role or "").strip().lower()
+    ord_idx = _parse_ordinal_link_index(desc)
+    if not inferred_role:
+        low = desc.lower()
+        if ord_idx is not None or any(w in low for w in ("link", "search result")):
+            inferred_role = "link"
+        elif "tab" in low:
+            inferred_role = "tab"
     try:
         from core import screenview
         view = _get_fresh_view(budget_s=1.8)
         if view is None or view.degraded or not view.elements:
             return None
-        # Skip scanning POWER's own window so "click Start" / "click Chrome"
-        # falls through to the desktop-wide vision locator.
+        # Skip scanning POWER's own window so desktop-wide clicks fall through to vision.
         if view.pid and screenview.is_own_pid(view.pid):
             return None
+
+        win_top = int(view.window_rect[1]) if view.window_rect and len(view.window_rect) >= 2 else 0
+
+        # Ordinal link selection (e.g. "first link", "second result") — pick real
+        # page content links top-to-bottom, skipping toolbar/lens/address-bar icons.
+        if ord_idx is not None:
+            page_links = [
+                el for el in view.elements
+                if el.role == "link"
+                and el.enabled
+                and el.width >= 24
+                and el.height >= 12
+                and (el.name or "").strip()
+                and not _is_browser_chrome_element(el, win_top)
+            ]
+            # Sort visually top-to-bottom, left-to-right.
+            page_links.sort(key=lambda e: (e.top, e.left))
+            if 0 <= ord_idx < len(page_links):
+                return page_links[ord_idx]
+            # Do NOT fall through to fuzzy match for ordinal links — prevents
+            # accidentally matching a "Search" / lens button in browser chrome.
+            return None
+
+        if inferred_role:
+            el = view.first(desc, role=inferred_role, interactable_only=True)
+            if el is not None and el.enabled and el.width >= 2 and el.height >= 2:
+                if inferred_role == "link" and _is_browser_chrome_element(el, win_top):
+                    return None
+                return el
         el = view.first(desc, role=role or "", interactable_only=True)
         if el is None:
             el = view.first(desc, role=role or "", interactable_only=False)
         if el is not None and el.enabled and el.width >= 2 and el.height >= 2:
+            if inferred_role == "link" and _is_browser_chrome_element(el, win_top):
+                return None
             return el
     except Exception as e:
         print(f"[ComputerControl] ⚠️ accessibility lookup failed: {e}")
@@ -661,11 +753,16 @@ def _screen_find_vision(description: str, monitor: dict | None = None) -> tuple[
         image_bytes = buf.getvalue()
 
         prompt = (
-            "Locate the UI element described as: "
+            "Locate the EXACT UI element described as: "
             f"'{description}'.\n"
             "The screenshot has a faint cyan coordinate grid from 0 to 1000 on both axes "
             "(left edge x=0, right edge x=1000, top edge y=0, bottom edge y=1000).\n"
-            "Reply with ONLY JSON for the center of that element: "
+            "STRICT TARGETING RULES:\n"
+            "- If asked for a 'link', 'first link', or 'search result', target the clickable "
+            "result title/URL in the main page content (NOT the search box, NOT the "
+            "magnifying-glass/lens icon, and NOT the browser address bar).\n"
+            "- If asked for a 'button' or 'icon', target the exact button/icon center.\n"
+            "- Reply with ONLY JSON for the center of that element: "
             '{"x": 500, "y": 500}\n'
             'If it is not visible, reply ONLY: {"found": false}'
         )
@@ -880,15 +977,121 @@ def computer_control(
                 limit=int(params.get("amount", 40) or 40),
             )
 
-        if action == "move":
+        if action in ("move", "smooth_move"):
             if params.get("description") and params.get("x") is None and params.get("y") is None:
                 return _act_on_description(params.get("description", ""), role=params.get("role", ""), hover_only=True)
-            return _move(int(params.get("x", 0)), int(params.get("y", 0)))
+            dur = float(params.get("seconds", 0.25) or 0.25)
+            return _move(int(params.get("x", 0)), int(params.get("y", 0)), duration=dur, curve=(action == "smooth_move"))
+
+        if action == "move_path":
+            _require_pyautogui()
+            pts = _parse_points(params.get("points"))
+            if not pts:
+                return "No valid coordinates supplied in 'points'."
+            count = _draw.move_path(pyautogui, pts)
+            return f"Moved cursor smoothly through {count} points (ended at {pts[-1]})"
+
+        if action in ("drag_path", "draw_stroke"):
+            _require_pyautogui()
+            pts = _parse_points(params.get("points"))
+            if len(pts) < 2:
+                return "drag_path needs at least 2 points in 'points'."
+            btn = params.get("button") or "left"
+            smooth = bool(params.get("smooth", action == "draw_stroke"))
+            drawn = _draw.drag_path(pyautogui, pts, button=btn, smooth=smooth)
+            return f"Dragged continuous stroke across {drawn} points from {pts[0]} to {pts[-1]} [{btn}]"
+
+        if action == "mouse_down":
+            _require_pyautogui()
+            btn = params.get("button") or "left"
+            x = params.get("x")
+            y = params.get("y")
+            if x is not None and y is not None:
+                x, y = _clamp_to_screen(int(x), int(y))
+            return _draw.mouse_down(pyautogui, button=btn, x=x, y=y)
+
+        if action == "mouse_up":
+            _require_pyautogui()
+            btn = params.get("button") or "left"
+            x = params.get("x")
+            y = params.get("y")
+            if x is not None and y is not None:
+                x, y = _clamp_to_screen(int(x), int(y))
+            return _draw.mouse_up(pyautogui, button=btn, x=x, y=y)
+
+        if action == "canvas_rect":
+            _require_pyautogui()
+            cl, ct, cw, ch = _draw.detect_canvas_rect(pyautogui)
+            return f"Canvas: left={cl}, top={ct}, width={cw}, height={ch}"
+
+        if action == "draw_shape":
+            _require_pyautogui()
+            shape = (params.get("shape") or params.get("description") or "").strip().lower()
+            if not shape:
+                return "No shape specified (line | rect | square | circle | ellipse | triangle | arc | polygon | star)."
+            cl, ct, cw, ch = _draw.detect_canvas_rect(pyautogui)
+            cx = params.get("x")
+            cy = params.get("y")
+            w = params.get("width")
+            h = params.get("height")
+            if cx is None or cy is None:
+                if shape in ("rect", "rectangle", "square", "box", "triangle"):
+                    cx, cy = int(cl + cw * 0.30), int(ct + ch * 0.25)
+                elif shape == "line":
+                    cx, cy = int(cl + cw * 0.20), int(ct + ch * 0.50)
+                else:
+                    cx, cy = int(cl + cw * 0.50), int(ct + ch * 0.50)
+            if w is None:
+                w = int(cl + cw * 0.80) if shape == "line" else int(min(cw, ch) * 0.42)
+            if h is None:
+                h = int(ct + ch * 0.50) if shape == "line" else int(w)
+            pts = _draw.shape_to_points(
+                shape, float(cx), float(cy), float(w), float(h),
+                start_angle=float(params.get("start_angle", 0.0) or 0.0),
+                end_angle=float(params.get("end_angle", 360.0) or 360.0),
+                sides=int(params.get("sides", 5) or 5),
+            )
+            clamped = [_clamp_to_screen(int(round(px)), int(round(py))) for px, py in pts]
+            btn = params.get("button") or "left"
+            drawn = _draw.drag_path(pyautogui, clamped, button=btn, smooth=False)
+            return f"Drew {shape} across {drawn} mouse points inside ({cl},{ct},{cw}x{ch})"
+
+        if action in ("draw", "draw_on_canvas", "freehand_draw"):
+            _require_pyautogui()
+            subject = (params.get("description") or params.get("text") or params.get("shape") or "").strip()
+            raw_strokes = params.get("strokes")
+            if isinstance(raw_strokes, str):
+                try:
+                    raw_strokes = json.loads(raw_strokes)
+                except Exception:
+                    raw_strokes = None
+            res = _draw.draw_subject(subject, pyautogui, strokes=raw_strokes)
+            if res.get("ok"):
+                verified = res.get("verified", True)
+                diff_px = res.get("changed_pixels", -1)
+                prep = res.get("prep") or ""
+                prep_s = f" | prep: {prep}" if prep else ""
+                if verified is False:
+                    return (
+                        f"WARNING: moved mouse across {res['strokes']} strokes "
+                        f"({res['points']} points) for '{res['subject']}' on canvas "
+                        f"{res['canvas']}, but NO ink pixels changed (diff={diff_px}). "
+                        f"Make sure a Brush/Pencil tool and non-white color are selected in Paint."
+                        f"{prep_s}"
+                    )
+                return (
+                    f"Drew '{res['subject']}' with {res['strokes']} strokes "
+                    f"({res['points']} mouse points, source={res['source']}, "
+                    f"verified={verified}, changed_px={diff_px}) "
+                    f"on canvas {res['canvas']}{prep_s}"
+                )
+            return f"Drawing failed: {res.get('error', 'unknown error')}"
 
         if action == "drag":
             return _drag(
                 int(params.get("x1", 0)), int(params.get("y1", 0)),
                 int(params.get("x2", 0)), int(params.get("y2", 0)),
+                duration=float(params.get("seconds", 0.45) or 0.45),
             )
 
         if action == "hotkey":
@@ -986,10 +1189,13 @@ def computer_control(
 TOOL = {
     "name": "computer_control",
     "description": (
-        "Full mouse, cursor, keyboard, and screen control. You CAN move the "
-        "cursor, click, double-click, right-click, middle-click, hover, drag, "
-        "scroll, type, press hotkeys, take screenshots, inspect clickable UI "
-        "elements, and CLOSE a named application. "
+        "Full mouse, cursor, keyboard, canvas drawing, and screen control. "
+        "You CAN move the cursor smoothly (move, smooth_move, move_path), click, "
+        "double-click, right-click, middle-click, hover, press/release buttons "
+        "(mouse_down, mouse_up), drag straight or continuous freehand paths "
+        "(drag, drag_path, draw_stroke), draw geometric shapes (draw_shape), "
+        "and plan & draw ANY subject on an open canvas like MS Paint "
+        "(draw_on_canvas with description='elephant', 'house', 'cat', etc.). "
         "When the user says 'click <thing>' or 'click that', call "
         "action='screen_click' with description='<button/icon/link/item>' — it "
         "checks the exact OS accessibility tree first and falls back to DPI-safe "
@@ -1012,7 +1218,7 @@ TOOL = {
     # Used in place of `description` only when a small model is on a tool
     # budget - Gemini still gets the full text. See providers/schema.py.
     "brief": (
-        "Full cursor & keyboard control: screen_click/screen_double_click/screen_right_click (by description), list_elements + click_element, click/hover/move/drag, cursor_pos, type, hotkeys, scroll, screenshot, and close_app."
+        "Full cursor, drawing & keyboard control: draw_on_canvas, draw_shape, drag_path/draw_stroke, mouse_down/mouse_up, smooth_move/move_path, screen_click/double/right_click, list_elements + click_element, click/hover/move/drag, type, hotkeys, scroll, screenshot, close_app."
     ),
     "parameters": {
         "type": "OBJECT",
@@ -1023,10 +1229,48 @@ TOOL = {
                     "screen_click | screen_double_click | screen_right_click | "
                     "screen_hover | screen_find | list_elements | click_element | "
                     "click | double_click | right_click | middle_click | triple_click | "
-                    "hover | move | drag | cursor_pos | type | smart_type | hotkey | "
-                    "press | scroll | copy | paste | screenshot | wait | clear_field | "
-                    "focus_window | close_app | random_data | user_data"
+                    "hover | move | smooth_move | move_path | drag | drag_path | "
+                    "draw_stroke | mouse_down | mouse_up | draw_shape | "
+                    "draw_on_canvas | canvas_rect | cursor_pos | type | smart_type | "
+                    "hotkey | press | scroll | copy | paste | screenshot | wait | "
+                    "clear_field | focus_window | close_app | random_data | user_data"
                 )
+            },
+            "shape": {
+                "type": "STRING",
+                "description": "For draw_shape: line | rect | square | circle | ellipse | triangle | arc | polygon | star"
+            },
+            "points": {
+                "type": "STRING",
+                "description": "For move_path/drag_path/draw_stroke: coordinate list JSON [[x,y],...] or 'x1,y1;x2,y2;...'"
+            },
+            "strokes": {
+                "type": "STRING",
+                "description": "Optional normalized [0..1] JSON stroke list for draw_on_canvas (auto-planned by AI if omitted)"
+            },
+            "width": {
+                "type": "NUMBER",
+                "description": "Shape width (or end X for line) in draw_shape"
+            },
+            "height": {
+                "type": "NUMBER",
+                "description": "Shape height (or end Y for line) in draw_shape"
+            },
+            "start_angle": {
+                "type": "NUMBER",
+                "description": "Start angle in degrees for arc shape"
+            },
+            "end_angle": {
+                "type": "NUMBER",
+                "description": "End angle in degrees for arc shape"
+            },
+            "sides": {
+                "type": "INTEGER",
+                "description": "Number of sides/points for polygon or star"
+            },
+            "smooth": {
+                "type": "BOOLEAN",
+                "description": "Apply Catmull-Rom curve smoothing for drag_path/draw_stroke"
             },
             "app_name": {
                 "type": "STRING",

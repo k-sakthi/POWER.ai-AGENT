@@ -278,7 +278,7 @@ class DesktopCompanion(QWidget):
         dt = min(0.05, max(0.0, now - self._last_step))
         self._last_step = now
 
-        if now - self._last_state_read >= 0.06:
+        if now - self._last_state_read >= 0.04:
             self._state, self._live_level, self._app_running = MiniCompanion.read_live_info()
             self._last_state_read = now
             if self._app_running != self._last_app_running:
@@ -293,7 +293,8 @@ class DesktopCompanion(QWidget):
             draw_state = "LISTENING"
             level = 0.42 + 0.22 * abs(math.sin(now * 9.0))
         elif draw_state == "SPEAKING" and level < 0.05:
-            level = 0.28 + 0.18 * abs(math.sin(now * 9.5))
+            # Smooth rhythmic vocal pulse fallback so the orb visibly breathes while speaking.
+            level = 0.30 + 0.28 * abs(math.sin(now * 7.8)) * (0.65 + 0.35 * abs(math.cos(now * 3.1)))
 
         speaking = draw_state == "SPEAKING"
         muted = draw_state == "MUTED"
@@ -403,11 +404,41 @@ class DesktopCompanion(QWidget):
         self.update()
 
     def _resize_for_orb(self) -> None:
-        # Room for soft aurora glow + staggered click ripples without clipping.
-        dim = max(46, int(math.ceil(self._radius * 3.5)))
+        # Generous padding so the orb can expand up to ~1.42x while speaking + emit ripples without clipping.
+        dim = max(64, int(math.ceil(self._radius * 4.2)))
         self.resize(dim, dim)
 
+    def _focus_existing_power(self) -> bool:
+        """If POWER's main window is already open, raise/focus it instead of spawning a duplicate."""
+        if sys.platform != "win32":
+            return False
+        try:
+            import win32con
+            import win32gui
+            found = []
+            def _cb(hwnd, _):
+                if win32gui.IsWindowVisible(hwnd):
+                    t = win32gui.GetWindowText(hwnd) or ""
+                    if "POWER" in t and "MARK LVII" in t:
+                        found.append(hwnd)
+                return True
+            win32gui.EnumWindows(_cb, None)
+            if found:
+                hwnd = found[0]
+                if win32gui.IsIconic(hwnd):
+                    win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+                win32gui.SetForegroundWindow(hwnd)
+                return True
+        except Exception:
+            pass
+        return False
+
     def _open_jarvis(self) -> None:
+        if self._app_running or MiniCompanion.is_app_running():
+            if self._focus_existing_power():
+                return
+            if self._app_running:
+                return
         log_path = BASE_DIR / "reports" / "jarvis-companion.log"
         try:
             (BASE_DIR / "reports").mkdir(parents=True, exist_ok=True)

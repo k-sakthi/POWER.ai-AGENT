@@ -1,5 +1,5 @@
 """
-Local wake-word detection for POWER ("Hello Power").
+Local strict wake-word detection for POWER ("Hello Power").
 
 Design goals:
   • ZERO cost when the feature is off — vosk is imported ONLY inside start(),
@@ -7,9 +7,11 @@ Design goals:
   • ZERO latency on the audio path — the microphone callback only ever does a
     cheap, non-blocking queue push (feed()); inference runs in this module's
     own background thread.
-  • Exact custom phrase — uses Vosk's constrained grammar mode
-    ``["hello power", "[unk]"]`` so it runs 100% offline on CPU with very low
-    false positives and without needing a custom-trained neural wake model.
+  • STRICT phrase matching — uses Vosk's constrained grammar WITH explicit
+    distractor phrases ("hello", "hello there", "hey power", "power", …) plus
+    ``SetWords(True)`` confidence & timing validation on FINALIZED results
+    only (never ``PartialResult``). This stops single-word "Hello",
+    "Hello there", or "Hey Power" from falsely triggering activation.
 """
 from __future__ import annotations
 
@@ -29,8 +31,32 @@ from typing import Callable
 
 # User-facing wake phrase.
 WAKE_PHRASE = "Hello Power"
-WAKE_GRAMMAR = '["hello power", "[unk]"]'
-_WAKE_RE = re.compile(r"\bhello\s+power\b", re.IGNORECASE)
+WAKE_TOKENS = ("hello", "power")
+
+# Explicit distractors prevent Kaldi from force-aligning "hello", "hello there",
+# or "hey power" onto "hello power".
+WAKE_GRAMMAR = json.dumps([
+    "hello power",
+    "hello",
+    "hello there",
+    "hello everyone",
+    "hello friend",
+    "hello world",
+    "hey power",
+    "hi power",
+    "hey there",
+    "hey jarvis",
+    "okay power",
+    "power",
+    "[unk]",
+])
+
+_PUNCT_RE = re.compile(r"[^\w\s\[\]]+", re.UNICODE)
+
+# Acoustic / word-level verification thresholds (for Vosk SetWords(True)).
+MIN_WORD_CONF = 0.60
+MAX_INTER_WORD_GAP_S = 0.85
+MIN_WORD_DURATION_S = 0.12
 
 # Small offline English Vosk model (~40 MB zip, ~68 MB extracted).
 MODEL_NAME = "vosk-model-small-en-us-0.15"
@@ -43,11 +69,70 @@ SAMPLE_RATE = 16000
 COOLDOWN_SEC = 2.5
 
 
-def matches_wake_phrase(text: str) -> bool:
-    """Return True when transcript text contains the exact wake phrase."""
+def normalize_tokens(text: str) -> list[str]:
+    """Lowercase, strip punctuation, remove ``[unk]`` noise tags, split words."""
     if not text:
+        return []
+    cleaned = _PUNCT_RE.sub(" ", str(text).lower())
+    return [tok for tok in cleaned.split() if tok and tok != "[unk]"]
+
+
+def matches_wake_phrase(text: str) -> bool:
+    """Strictly return True ONLY for the exact wake phrase 'hello power'.
+
+    Examples:
+      "Hello Power"   -> True
+      "Hello, Power!" -> True
+      "Hello"         -> False
+      "Hello there"   -> False
+      "Hey Power"     -> False
+      "Hi Power"      -> False
+      "Power"         -> False
+    """
+    tokens = normalize_tokens(text)
+    return tuple(tokens) == WAKE_TOKENS
+
+
+def verify_vosk_result(result: dict, *, min_conf: float = MIN_WORD_CONF) -> bool:
+    """Verify both strict text AND word-level confidence/timing on a final Vosk result."""
+    if not isinstance(result, dict):
         return False
-    return _WAKE_RE.search(text.strip()) is not None
+    if not matches_wake_phrase(result.get("text", "")):
+        return False
+
+    raw_words = result.get("result")
+    if not isinstance(raw_words, list) or not raw_words:
+        # If no word timing array was emitted by the decoder, fall back to strict text only.
+        return True
+
+    words = [w for w in raw_words if isinstance(w, dict) and str(w.get("word", "")).lower() != "[unk]"]
+    if len(words) != 2:
+        return False
+    w0, w1 = words[0], words[1]
+    if str(w0.get("word", "")).lower() != WAKE_TOKENS[0]:
+        return False
+    if str(w1.get("word", "")).lower() != WAKE_TOKENS[1]:
+        return False
+
+    # Require confident recognition of BOTH words.
+    try:
+        if float(w0.get("conf", 0.0)) < min_conf or float(w1.get("conf", 0.0)) < min_conf:
+            return False
+    except (TypeError, ValueError):
+        return False
+
+    # Reject noise blips or long pauses between "hello" and "power".
+    try:
+        s0, e0 = float(w0.get("start", 0.0)), float(w0.get("end", 0.0))
+        s1, e1 = float(w1.get("start", 0.0)), float(w1.get("end", 0.0))
+        if (e0 - s0) < MIN_WORD_DURATION_S or (e1 - s1) < MIN_WORD_DURATION_S:
+            return False
+        if (s1 - e0) > MAX_INTER_WORD_GAP_S:
+            return False
+    except (TypeError, ValueError):
+        return False
+
+    return True
 
 
 def is_installed() -> bool:
@@ -124,21 +209,17 @@ def install_and_download(
 
 
 class WakeWordDetector:
-    """Offline keyword detector listening for 'Hello Power' in a background thread.
-
-    The mic callback calls ``feed(frame_int16)`` with 16 kHz mono int16 frames;
-    detections invoke ``on_detect()`` on this detector's worker thread.
-    """
+    """Offline strict keyword detector listening for 'Hello Power'."""
 
     def __init__(
         self,
         on_detect: Callable[[], None],
-        threshold: float = 0.5,  # kept for backwards compatibility with callers
+        threshold: float = MIN_WORD_CONF,
         logger: Callable[[str], None] = print,
         notify: Callable[[str], None] | None = None,
     ) -> None:
         self._on_detect = on_detect
-        self._threshold = threshold
+        self._threshold = max(0.50, min(0.95, float(threshold)))
         self._logger = logger
         self._notify = notify or (lambda _msg: None)
         self._queue: queue.Queue = queue.Queue(maxsize=64)
@@ -166,6 +247,10 @@ class WakeWordDetector:
                 pass
             self._model = Model(str(MODEL_DIR))
             self._rec = KaldiRecognizer(self._model, SAMPLE_RATE, WAKE_GRAMMAR)
+            try:
+                self._rec.SetWords(True)
+            except Exception:
+                pass
         except Exception as e:
             self._logger(f"Wake word: could not load model — {e}")
             self._notify("Wake word unavailable — use the WAKE NOW button.")
@@ -177,7 +262,7 @@ class WakeWordDetector:
         self._ready = True
         self._thread = threading.Thread(target=self._loop, daemon=True, name="WakeWordThread")
         self._thread.start()
-        self._logger(f"Wake word: listening for '{WAKE_PHRASE}'.")
+        self._logger(f"Wake word: strictly listening for '{WAKE_PHRASE}'.")
         return True
 
     def stop(self) -> None:
@@ -236,6 +321,15 @@ class WakeWordDetector:
         self._last_fire = now
         return True
 
+    def _check_result(self, result: dict) -> bool:
+        if not verify_vosk_result(result, min_conf=self._threshold):
+            return False
+        now = time.monotonic()
+        if now - self._last_fire < COOLDOWN_SEC:
+            return False
+        self._last_fire = now
+        return True
+
     def _loop(self) -> None:
         while self._running:
             try:
@@ -249,20 +343,15 @@ class WakeWordDetector:
                 if rec is None:
                     break
 
-                matched = False
+                # STRICT: only trigger on finalized utterance results (never PartialResult).
                 if rec.AcceptWaveform(chunk):
                     res = json.loads(rec.Result() or "{}")
-                    matched = self._check_text(res.get("text", ""))
-                else:
-                    pres = json.loads(rec.PartialResult() or "{}")
-                    matched = self._check_text(pres.get("partial", ""))
-
-                if matched:
-                    self._drain()
-                    self._reset_recognizer()
-                    try:
-                        self._on_detect()
-                    except Exception as e:
-                        self._logger(f"Wake word: on_detect error — {e}")
+                    if self._check_result(res):
+                        self._drain()
+                        self._reset_recognizer()
+                        try:
+                            self._on_detect()
+                        except Exception as e:
+                            self._logger(f"Wake word: on_detect error — {e}")
             except Exception as e:
                 self._logger(f"Wake word: inference error — {e}")

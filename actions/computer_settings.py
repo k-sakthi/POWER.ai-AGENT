@@ -1081,6 +1081,41 @@ def computer_settings(
             return outcome.failed("computer_settings",
                                   f"the volume could not be set: {e}", wanted=action)
 
+    if action in ("minimize", "maximize", "restore"):
+        target_name = str(
+            params.get("target")
+            or params.get("app_name")
+            or params.get("window")
+            or (value if value and not str(value).strip().isdigit() else "")
+            or ""
+        ).strip()
+        try:
+            from actions import _window_ops
+            res = _window_ops.set_window_state(action, target_name=target_name, allow_mouse_fallback=True)
+            if res.get("ok") and res.get("verified"):
+                return outcome.done(
+                    "computer_settings",
+                    wanted=action,
+                    window=res.get("title") or target_name or "active window",
+                    method=res.get("method"),
+                    verified=True,
+                )
+            if res.get("ok"):
+                return outcome.unverified(
+                    "computer_settings",
+                    f"requested {action} via {res.get('method')} but could not confirm final state",
+                    wanted=action,
+                    window=res.get("title") or target_name,
+                )
+            return outcome.failed(
+                "computer_settings",
+                res.get("error") or f"could not {action} window",
+                wanted=action,
+                window=target_name or None,
+            )
+        except Exception as e:
+            return outcome.failed("computer_settings", f"{action} failed: {e}", wanted=action)
+
     if action in ("type_text", "write_on_screen", "type", "write"):
         text = str(value or params.get("text", "")).strip()
         if not text:
@@ -1321,7 +1356,7 @@ TOOL = {
                     "media_play_pause | media_next | media_previous | media_stop | "
                     "seek_forward | seek_backward | "
                     "pause_video | close_window | full_screen | "
-                    "minimize | maximize | snap_left | snap_right | "
+                    "minimize | maximize | restore | snap_left | snap_right | "
                     "switch_window | show_desktop | task_manager | focus_search | "
                     "refresh_page | close_tab | new_tab | next_tab | prev_tab | "
                     "go_back | go_forward | zoom_in | zoom_out | zoom_reset | "
@@ -1352,6 +1387,10 @@ TOOL = {
             "times": {
                 "type": "INTEGER",
                 "description": "How many times to repeat a key action (zoom_in, next_tab, go_back, press_key...). Default 1."
+            },
+            "app_name": {
+                "type": "STRING",
+                "description": "Optional target window/application name for minimize, maximize, or restore (e.g. 'Chrome', 'Notepad'). Automatically falls back to clicking the title-bar button with the mouse if the direct command fails."
             }
         },
         "required": []

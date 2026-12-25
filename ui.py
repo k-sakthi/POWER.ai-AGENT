@@ -101,8 +101,22 @@ class JarvisUI:
     def __init__(self, face_path: str, size=None):
         _apply_ui_scale()
         self._app = QApplication.instance() or QApplication(sys.argv)
+        self._app.setApplicationName("POWER")
         self._app.setStyle("Fusion")
+        try:
+            from PyQt6.QtGui import QIcon
+            _ico = Path(__file__).resolve().parent / "config" / "jarvis.ico"
+            if _ico.is_file():
+                self._app.setWindowIcon(QIcon(str(_ico)))
+        except Exception:
+            pass
         self._win = MainWindow(face_path)
+        try:
+            _ic = self._app.windowIcon()
+            if not _ic.isNull():
+                self._win.setWindowIcon(_ic)
+        except Exception:
+            pass
         self.root = _RootShim(self._app)
         self._win.show()
 
